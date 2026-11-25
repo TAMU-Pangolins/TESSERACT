@@ -55,6 +55,7 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 _PYTHON     = None   # set in main() after reading python_exec from [basics]
 
 from extract_resonance_data import load_reaction_params
+from nucres.physics import wigner_limit_eV
 from nucres.reaction_names import file_stem
 from nucres.ratesmc_output import count_valid_rate_rows
 
@@ -264,22 +265,9 @@ def _check_integration_outputs(exp_file_str: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # Physics helper
 # ─────────────────────────────────────────────────────────────────────────────
-HBARC_MEV_FM = 197.3269804
-AMU_MEV = 931.49410242
-
-
 def _wigner_limit_ev(m1_u: float, m2_u: float, r0_fm: float) -> float:
-    """
-    Wigner limit gamma_W^2 = hbar^2 / (mu R^2) in eV, R = r0 (m1^1/3 + m2^1/3).
-
-    This is the convention of Pogrebnyak et al., PRC 88, 015808 (2013), eq. 1,
-    and of RatesMC (Gamma = 2 P theta^2 hbar^2 / (mu R^2)), in which the mean
-    reduced widths mean_i = 0.018 and mean_o = 0.0045 are quoted; the
-    3 hbar^2 / (2 mu R^2) form is 1.5x larger.
-    """
-    mu = m1_u * m2_u / (m1_u + m2_u) * AMU_MEV
-    R = r0_fm * (m1_u ** (1 / 3) + m2_u ** (1 / 3))
-    return HBARC_MEV_FM ** 2 / (mu * R ** 2) * 1e6
+    """Wigner limit hbar^2 / (mu R^2) in eV (`nucres.physics.wigner_limit_eV`)."""
+    return wigner_limit_eV(m1_u, m2_u, r0_fm)
 
 
 def compute_gamma(rxn, mean_i: float, mean_o: float):
@@ -338,7 +326,8 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
     except ValueError as exc:
         sys.exit(f"[resonance] {exc}")
     gamma_i, gamma_o = compute_gamma(rxn, float(mean_i), float(mean_o))
-    # Entrance Wigner limit for the alpha-cluster theta^2 (same convention as mean_i).
+    # Entrance Wigner limit for the alpha-cluster theta^2 and the theta^2
+    # integration criterion (same convention as mean_i).
     cluster_wigner = _wigner_limit_ev(rxn.M_proj, rxn.M_targ, rxn.R0_fm)
     exit_note = "mean gamma width" if (rxn.Z_exit == 0 and rxn.M_exit == 0.0) else "reduced width"
     print(f"[resonance] gamma_i = {gamma_i:.4e} eV  |  gamma_o = {gamma_o:.4e} eV ({exit_note})")
@@ -378,6 +367,9 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                 cmd.extend(["--U-offset-mev", resonance['U_offset_mev']])
             if 'int_width_cutoff' in resonance:
                 cmd.extend(['--int-width-cutoff', resonance['int_width_cutoff']])
+            # Entrance Wigner limit for the theta^2 criterion of the hybrid
+            # integration rule (--int-theta2-min).
+            cmd.extend(['--entrance-wigner-eV', str(cluster_wigner)])
             if seed_base is not None:
                 # One base seed for the whole ensemble; each run gets its own
                 # stream (base + j), so runs are reproducible but independent.
@@ -394,6 +386,10 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                               ('unitarity_limit', '--unitarity-limit'),
                               ('level_density_jpi', '--level-density-jpi'),
                               ('spin_cutoff_sigma2', '--spin-cutoff-sigma2'),
+                              ('level_density_source', '--level-density-source'),
+                              ('talys_ld_dir', '--talys-ld-dir'),
+                              ('int_theta2_min', '--int-theta2-min'),
+                              ('int_lowest_n', '--int-lowest-n'),
                               ('exit_width_model', '--exit-width-model'),
                               ('levels_dir', '--levels-dir'),
                               ('continuum_dU', '--continuum-dU'),

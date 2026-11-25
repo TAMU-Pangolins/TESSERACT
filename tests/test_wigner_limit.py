@@ -64,3 +64,24 @@ class ClusterPlumbingTest(unittest.TestCase):
     def test_cluster_options_are_off_by_default(self):
         cmd = self._cmd({})
         self.assertFalse(any(str(a).startswith("--cluster") for a in cmd))
+
+
+class NewResonanceOptionsPlumbingTest(unittest.TestCase):
+    _cmd = ClusterPlumbingTest._cmd
+
+    def test_entrance_wigner_limit_is_always_passed(self):
+        cmd = self._cmd({})
+        rxn = tesseract.load_reaction_params(
+            tesseract.Path(__file__).resolve().parent.parent / "input" / "22Ne(a,n)25Mg.txt")
+        w = float(cmd[cmd.index("--entrance-wigner-eV") + 1])
+        self.assertAlmostEqual(w, tesseract._wigner_limit_ev(rxn.M_proj, rxn.M_targ, rxn.R0_fm))
+        for flag in ("--int-theta2-min", "--int-lowest-n", "--level-density-source",
+                     "--talys-ld-dir"):
+            self.assertNotIn(flag, cmd)   # CLI defaults apply
+
+    def test_hybrid_rule_and_level_density_source_reach_build_ratesmc_input(self):
+        cmd = self._cmd({"int_theta2_min": "inf", "int_lowest_n": "0",
+                         "level_density_source": "talys_ld2", "talys_ld_dir": "/x/ld"})
+        for flag, value in (("--int-theta2-min", "inf"), ("--int-lowest-n", "0"),
+                            ("--level-density-source", "talys_ld2"), ("--talys-ld-dir", "/x/ld")):
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)

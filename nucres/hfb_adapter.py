@@ -9,8 +9,11 @@ from common.densities_retrieval import (
     apply_hfb_corrections,
     apply_level_density_jpi,
     build_rho_interpolator,
+    hfb_sigma2,
     read_hfb_cor,
     read_hfb_tab,
+    read_talys_nld,
+    talys_nld_ldmodel,
 )
 
 from .config import resolve_data_root
@@ -144,6 +147,122 @@ def load_hfb_record(
         )
     rec = apply_level_density_jpi(rec, level_density_jpi, spin_cutoff_sigma2)
     return rec
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Level-density source: RIPL-3 HFB tables or TALYS phenomenological models
+# ─────────────────────────────────────────────────────────────────────────────
+LEVEL_DENSITY_SOURCES = ("hfb", "talys_ld1", "talys_ld2")
+
+# Checked-in TALYS tables: <DEFAULT_TALYS_LD_DIR>/talys-ld<N>/nldZZZAAA.tab
+# (scripts/make_talys_ld_tables.py).
+DEFAULT_TALYS_LD_DIR = Path(__file__).resolve().parent.parent / "data" / "densities"
+
+
+def talys_ldmodel(source: str) -> int | None:
+    """TALYS ldmodel of a level-density source ("talys_ld1" -> 1); None for "hfb"."""
+    source = str(source).strip().lower()
+    if source not in LEVEL_DENSITY_SOURCES:
+        raise ValueError(
+            f"level_density_source must be one of {LEVEL_DENSITY_SOURCES}; got {source!r}."
+        )
+    return None if source == "hfb" else int(source[len("talys_ld"):])
+
+
+def resolve_talys_ld_path(Z: int, A: int, ldmodel: int,
+                          talys_ld_dir: str | Path | None = None) -> Path:
+    """
+    Path of the TALYS ldmodel `ldmodel` table nldZZZAAA.tab for (Z, A).
+
+    `talys_ld_dir` (default: the checked-in data/densities) is searched as
+    `<dir>/talys-ld<N>/` and then as `<dir>/` itself, so it may name either
+    the root of the per-model directories or one model's directory. The
+    table's banner must state the same ldmodel.
+    """
+    root = Path(talys_ld_dir) if talys_ld_dir is not None else DEFAULT_TALYS_LD_DIR
+    name = f"nld{int(Z):03d}{int(A):03d}.tab"
+    for cand in (root / f"talys-ld{int(ldmodel)}" / name, root / name):
+        if cand.is_file():
+            stated = talys_nld_ldmodel(str(cand))
+            if stated != int(ldmodel):
+                raise ValueError(f"{cand} is a TALYS ldmodel {stated} table, "
+                                 f"not ldmodel {ldmodel}.")
+            return cand
+    raise FileNotFoundError(
+        f"No TALYS ldmodel {ldmodel} table {name} for Z={Z}, A={A} under {root} "
+        f"(looked in {root / f'talys-ld{int(ldmodel)}'} and {root}); generate it with "
+        f"scripts/make_talys_ld_tables.py."
+    )
+
+
+def load_level_density_record(
+    Z: int, A: int, *, source: str = "hfb", data_root=None, talys_ld_dir=None,
+    use_hfb_corrections: bool = False, hfb_correction=None,
+    level_density_jpi: str = "hfb", spin_cutoff_sigma2=None,
+):
+    r"""
+    Level-density record of nucleus (Z, A) from the configured source.
+
+    `source = "hfb"`: the RIPL-3 HFB table `zZZZ.tab`, renormalised with the
+    `.cor` entry when `use_hfb_corrections` (or with the explicit
+    `hfb_correction` = (ctable, ptable)), then given the `level_density_jpi`
+    split. `source = "talys_ld1"` / `"talys_ld2"`: the TALYS constant
+    temperature + Fermi gas (ldmodel 1) or back-shifted Fermi gas
+    (ldmodel 2) table with TALYS's own spin-cutoff, equal-parity J^pi split
+    (`resolve_talys_ld_path`, `read_talys_nld`). The HFB-specific options
+    are then not applicable: `use_hfb_corrections` (on by default in
+    tesseract.py) is ignored, while an explicit `hfb_correction` or
+    `level_density_jpi = "equilibrated"` raises ValueError rather than being
+    silently dropped.
+
+    Returns `(record, info)`; `info` holds the provenance (source, table and
+    .cor paths, ldmodel, whether corrections were applied) and the table's
+    own spin cutoff `sigma2_table` (`hfb_sigma2`, before any J^pi
+    replacement) on the record's U grid.
+    """
+    ldmodel = talys_ldmodel(source)
+    if ldmodel is not None:
+        if hfb_correction is not None:
+            raise ValueError(f"hfb_correction applies to the HFB tables only, not to "
+                             f"level_density_source = {source}.")
+        if str(level_density_jpi).strip().lower() != "hfb":
+            raise ValueError(
+                f"level_density_jpi = {level_density_jpi!r} applies to the HFB tables only; "
+                f"level_density_source = {source} uses TALYS's own spin-cutoff J^pi split."
+            )
+        tab = resolve_talys_ld_path(Z, A, ldmodel, talys_ld_dir)
+        record = read_talys_nld(str(tab))
+        if (record.header.Z, record.header.A) != (int(Z), int(A)):
+            raise ValueError(f"{tab} is tabulated for Z={record.header.Z}, A={record.header.A}, "
+                             f"not Z={Z}, A={A}.")
+        info = {"source": f"talys_ld{ldmodel}", "talys_ldmodel": ldmodel,
+                "tab_path": str(tab), "cor_path": None, "corrections_applied": False,
+                "sigma2_table": hfb_sigma2(record)}
+        return record, info
+
+    tab_p, cor_p = resolve_density_paths(Z, data_root=data_root)
+    record = load_hfb_record(
+        tab_path=str(tab_p),
+        cor_path=(str(cor_p) if cor_p is not None else None),
+        A=A,
+        use_corrections=(use_hfb_corrections and hfb_correction is None),
+        warn_if_ignored=False,
+    )
+    if hfb_correction is not None:
+        key = (record.header.Z, record.header.A)
+        record = apply_hfb_corrections(record, {key: tuple(map(float, hfb_correction))})
+        applied = True
+    else:
+        applied = bool(
+            use_hfb_corrections and cor_p is not None
+            and (record.header.Z, record.header.A) in read_hfb_cor(str(cor_p))
+        )
+    sigma2_table = hfb_sigma2(record)
+    record = apply_level_density_jpi(record, level_density_jpi, spin_cutoff_sigma2)
+    info = {"source": "hfb", "talys_ldmodel": None, "tab_path": str(tab_p),
+            "cor_path": (str(cor_p) if cor_p is not None else None),
+            "corrections_applied": applied, "sigma2_table": sigma2_table}
+    return record, info
 
 
 def rho_levels_per_eV_from_E(rho_UJpi, A, J_phys, pi, U_of_E_mev):

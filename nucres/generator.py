@@ -8,15 +8,11 @@ import numpy as np
 
 from common.densities_retrieval import (
     J_index,
-    apply_hfb_corrections,
-    apply_level_density_jpi,
-    hfb_sigma2,
-    read_hfb_cor,
     spin_cutoff_sigma2,
     spin_grid,
 )
 
-from .hfb_adapter import load_hfb_record, resolve_density_paths
+from .hfb_adapter import load_level_density_record
 from .physics import MASS_PROTON
 from .rates import ReactionRateResult, na_sigma_v_from_sigma
 from .resonance import Resonance, sigma_bw_constant
@@ -116,6 +112,16 @@ class HFBSamplerConfig:
     spin_cutoff_sigma2 : float or None
         Constant sigma^2 for the equilibrated split; None uses the RIPL-3
         back-shifted Fermi-gas systematic (`spin_cutoff_sigma2`).
+    level_density_source : {"hfb", "talys_ld1", "talys_ld2"}
+        Compound level density: the RIPL-3 HFB table (default) or a TALYS
+        ldmodel 1 (constant temperature + Fermi gas) / 2 (back-shifted Fermi
+        gas) table with TALYS's own J^pi split. The TALYS sources ignore
+        `use_hfb_corrections` and reject `hfb_correction` and an
+        `"equilibrated"` `level_density_jpi`
+        (`hfb_adapter.load_level_density_record`).
+    talys_ld_dir : str or Path or None
+        Directory of the TALYS tables (`hfb_adapter.resolve_talys_ld_path`);
+        None uses the checked-in data/densities.
     cluster_density : float
         Strong-alpha ("cluster") states per MeV added on top of the
         Porter-Thomas widths; 0 (default) disables them. See
@@ -172,6 +178,8 @@ class HFBSamplerConfig:
     hfb_correction: Optional[Tuple[float, float]] = None
     level_density_jpi: str = "hfb"
     spin_cutoff_sigma2: Optional[float] = None
+    level_density_source: str = "hfb"
+    talys_ld_dir: Optional[str | Path] = None
     cluster_density: float = 0.0
     cluster_window_mev: float = 4.0
     cluster_theta2_median: float = 0.45
@@ -549,29 +557,22 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
     def _U_of_E_mev(E_eV: np.ndarray) -> np.ndarray:
         return np.asarray(E_eV, dtype=float) * 1e-6 + float(config.U_offset_mev)
 
-    # Resolve the HFB level-density files once, up front, so the exact files
-    # and the isotope actually tabulated in them (record.header.Z/A) can be
+    # Resolve the level-density table once, up front, so the exact files and
+    # the isotope actually tabulated in them (record.header.Z/A) can be
     # reported in the output metadata, and so the one load (with corrections
     # applied if requested) feeds every J^pi channel density built below.
-    tab_p, cor_p = resolve_density_paths(config.Z, data_root=config.data_root)
-    record = load_hfb_record(
-        tab_path=str(tab_p),
-        cor_path=(str(cor_p) if cor_p is not None else None),
-        A=config.A,
-        use_corrections=(config.use_hfb_corrections and config.hfb_correction is None),
-        warn_if_ignored=False,
+    record, ld_info = load_level_density_record(
+        config.Z, config.A,
+        source=config.level_density_source,
+        data_root=config.data_root,
+        talys_ld_dir=config.talys_ld_dir,
+        use_hfb_corrections=config.use_hfb_corrections,
+        hfb_correction=config.hfb_correction,
+        level_density_jpi=config.level_density_jpi,
+        spin_cutoff_sigma2=config.spin_cutoff_sigma2,
     )
-    if config.hfb_correction is not None:
-        key = (record.header.Z, record.header.A)
-        record = apply_hfb_corrections(record, {key: tuple(map(float, config.hfb_correction))})
-        hfb_corrections_applied = True
-    else:
-        hfb_corrections_applied = bool(
-            config.use_hfb_corrections and cor_p is not None
-            and (record.header.Z, record.header.A) in read_hfb_cor(str(cor_p))
-        )
-    sigma2_table = hfb_sigma2(record)
-    record = apply_level_density_jpi(record, config.level_density_jpi, config.spin_cutoff_sigma2)
+    is_hfb = ld_info["source"] == "hfb"
+    sigma2_table = ld_info["sigma2_table"]
 
     # ── Spin/parity-resolved densities rho_{J pi}(E) on the energy grid ──────
     E_mev = np.linspace(config.E_min_mev, config.E_max_mev, config.n_density_points)
@@ -780,11 +781,14 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
         # Implicit level-density provenance: which files were actually read,
         # which isotope they are tabulated for (per the file's own header),
         # and whether the requested compound nucleus (config.Z/A) matches it.
+        "level_density_source": ld_info["source"],
+        "level_density_table": ld_info["tab_path"],
+        "talys_ldmodel": ld_info["talys_ldmodel"],
         "hfb_Z_requested": config.Z,
         "hfb_A_requested": config.A,
-        "hfb_tab_path": str(tab_p),
-        "hfb_cor_path": (str(cor_p) if cor_p is not None else None),
-        "hfb_corrections_applied": hfb_corrections_applied,
+        "hfb_tab_path": ld_info["tab_path"] if is_hfb else None,
+        "hfb_cor_path": ld_info["cor_path"],
+        "hfb_corrections_applied": ld_info["corrections_applied"],
         "hfb_correction_override": (list(map(float, config.hfb_correction))
                                     if config.hfb_correction is not None else None),
         "level_density_jpi": str(config.level_density_jpi).strip().lower(),

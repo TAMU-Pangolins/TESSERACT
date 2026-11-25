@@ -100,6 +100,11 @@ class Resonance:
         Optional orbital angular momenta for downstream serialization or analysis.
     parity : int or None
         Optional resonance parity (+1/-1); not used by the cross-section formulas.
+    Exf_keV : float or None
+        Excitation energy of the populated final state in keV.
+    theta2_i : float or None
+        Entrance dimensionless reduced width theta^2 = gamma^2 / (hbar^2 / (mu R^2)),
+        when known; used only to choose RatesMC's per-resonance integration flag.
     """
 
     E_r: float  # eV
@@ -115,6 +120,7 @@ class Resonance:
     L3: Optional[int] = None
     parity: Optional[int] = None
     Exf_keV: Optional[float] = None  # populated final-state excitation energy, keV
+    theta2_i: Optional[float] = None  # entrance theta^2 (export Int selection only)
 
 
 def channel_radius_fm(A1, A2, r0=1.25):

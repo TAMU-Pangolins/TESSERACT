@@ -40,3 +40,6 @@ old_code_and_files/
 
 # Checked-in pipeline example; other working inputs remain ignored.
 !examples/22Mg_ap_25Al.in
+
+# Checked-in TALYS level-density tables (scripts/make_talys_ld_tables.py).
+!data/densities/talys-ld*/*.tab

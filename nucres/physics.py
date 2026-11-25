@@ -12,6 +12,22 @@ MASS_PROTON = 1.672621898e-27  # kg
 PI = 3.141592653589793
 BOLTZMANN = 1.380649e-23  # J / K
 AVOGADRO = 6.02214076e23  # 1 / mol
+HBARC_MEV_FM = 197.3269804  # MeV fm
+AMU_MEV = 931.49410242  # MeV / u
+
+
+def wigner_limit_eV(m1_u: float, m2_u: float, r0_fm: float) -> float:
+    """
+    Wigner limit gamma_W^2 = hbar^2 / (mu R^2) in eV, R = r0 (m1^1/3 + m2^1/3).
+
+    This is the convention of Pogrebnyak et al., PRC 88, 015808 (2013), eq. 1,
+    and of RatesMC (Gamma = 2 P theta^2 hbar^2 / (mu R^2)), in which the mean
+    reduced widths mean_i = 0.018 and mean_o = 0.0045 are quoted; the
+    3 hbar^2 / (2 mu R^2) form is 1.5x larger. Masses in u.
+    """
+    mu = m1_u * m2_u / (m1_u + m2_u) * AMU_MEV
+    R = r0_fm * (m1_u ** (1 / 3) + m2_u ** (1 / 3))
+    return HBARC_MEV_FM ** 2 / (mu * R ** 2) * 1e6
 
 
 def ev_to_j(x):

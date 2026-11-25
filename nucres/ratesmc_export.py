@@ -28,8 +28,19 @@ class RatesMCExportOptions:
         RatesMC integration flag, typically `0` for analytical or `1` for numerical.
     int_width_cutoff : float or None
         Optional dimensionless threshold for (Gamma_i + Gamma_o + Gamma_3)/E_r.
-        Above the threshold use numerical integration; otherwise use the
-        analytical narrow-resonance approximation. This is not an error bound.
+        When set, the flag is chosen per positive-energy resonance by the
+        hybrid rule: numerical integration (Int = 1) if the ratio exceeds the
+        threshold, or the entrance theta^2 (`Resonance.theta2_i`) is at least
+        `int_theta2_min`, or the resonance is among the `int_lowest_n`
+        lowest-energy ones (`render_rows`); otherwise the analytical
+        narrow-resonance approximation. This is not an error bound.
+    int_theta2_min : float
+        theta^2 criterion of the hybrid rule (default 0.1): narrow
+        cluster-like states keep their low-energy tails. inf disables it.
+    int_lowest_n : int
+        Lowest-energy criterion of the hybrid rule (default 20): the
+        resonances that set the rate at the lowest temperatures. 0 disables
+        it; with both disabled the rule is the width/energy cutoff alone.
     include_g3 : bool
         Whether the optional third-width columns should be retained.
     include_corr_frac : bool
@@ -66,6 +77,9 @@ class RatesMCExportOptions:
     # Int flag (0 = analytical, 1 = numerical)
     int_flag: int = 1
     int_width_cutoff: Optional[float] = None
+    # Hybrid-rule criteria added to the width cutoff (see docstring)
+    int_theta2_min: float = 0.1
+    int_lowest_n: int = 20
     # Whether to keep G3 columns; when False, G3 and DG3 are zeroed
     include_g3: bool = False
     # Include Corr/Frac column when template expects it.
@@ -86,6 +100,10 @@ class RatesMCExportOptions:
         if self.int_width_cutoff is not None:
             if not isfinite(self.int_width_cutoff) or self.int_width_cutoff < 0:
                 raise ValueError('Integration width cutoff must be finite and nonnegative')
+        if not self.int_theta2_min >= 0:
+            raise ValueError('int_theta2_min must be nonnegative (inf disables it)')
+        if int(self.int_lowest_n) != self.int_lowest_n or self.int_lowest_n < 0:
+            raise ValueError('int_lowest_n must be a nonnegative integer')
 
 
 @dataclass
@@ -194,9 +212,13 @@ def _frac_unc(value: float, frac: Optional[float]) -> float:
     return abs(value) * frac
 
 
-def resonance_to_row(res: Resonance, opts: RatesMCExportOptions) -> RatesMCRow:
+def resonance_to_row(res: Resonance, opts: RatesMCExportOptions,
+                     among_lowest: bool = False) -> RatesMCRow:
     """
     Map a `Resonance` object into a `RatesMCRow`, converting units to keV/eV.
+
+    `among_lowest` marks a resonance as one of the `opts.int_lowest_n`
+    lowest-energy ones (set by `render_rows`) for the hybrid Int rule.
 
     Parameters
     ----------
@@ -240,7 +262,9 @@ def resonance_to_row(res: Resonance, opts: RatesMCExportOptions) -> RatesMCRow:
     integration_flag = opts.int_flag
     if opts.int_width_cutoff is not None and res.E_r > 0.0:
         width_energy_ratio = (G1 + G2 + G3) / res.E_r
-        integration_flag = 1 if width_energy_ratio > opts.int_width_cutoff else 0
+        broad = width_energy_ratio > opts.int_width_cutoff
+        clustered = res.theta2_i is not None and res.theta2_i >= opts.int_theta2_min
+        integration_flag = 1 if (broad or clustered or among_lowest) else 0
 
     return RatesMCRow(
         Ecm=Ecm_keV,
@@ -308,6 +332,21 @@ def _row_as_strings(row: RatesMCRow, opts: RatesMCExportOptions) -> List[str]:
     return formatted
 
 
+def resonances_to_rows(
+    resonances: Iterable[Resonance], opts: RatesMCExportOptions
+) -> List[RatesMCRow]:
+    """
+    `resonance_to_row` for every resonance, marking the `opts.int_lowest_n`
+    lowest positive-energy resonances for the hybrid integration rule.
+    """
+    resonances = list(resonances)
+    positive = sorted((i for i, r in enumerate(resonances) if r.E_r > 0.0),
+                      key=lambda i: resonances[i].E_r)
+    lowest = set(positive[: int(opts.int_lowest_n)])
+    return [resonance_to_row(res, opts, among_lowest=i in lowest)
+            for i, res in enumerate(resonances)]
+
+
 def render_rows(
     resonances: Iterable[Resonance], opts: RatesMCExportOptions
 ) -> Tuple[List[str], List[int]]:
@@ -326,10 +365,7 @@ def render_rows(
     tuple[list[str], list[int]]
         Formatted lines and the computed column widths used to align them.
     """
-    rows_raw: List[List[str]] = []
-    for res in resonances:
-        row = resonance_to_row(res, opts)
-        rows_raw.append(_row_as_strings(row, opts))
+    rows_raw = [_row_as_strings(row, opts) for row in resonances_to_rows(resonances, opts)]
     specs = _column_specs(opts)
     widths = [len(label) for label, _, _ in specs]
     for row in rows_raw:

@@ -230,6 +230,90 @@ def read_hfb_tab(path: str, A: Optional[int] = None, strict: bool = True):
 
     return HFBRecord(header=header, positive=positive, negative=negative)
 
+# ------------------------- TALYS nld tables -------------------------
+
+_TALYS_LDMODEL = re.compile(r"ldmodel\s*=\s*(\d+)", re.IGNORECASE)
+
+
+def _talys_rows(lines: List[str]) -> List[List[float]]:
+    """Numeric data rows (U, T, Ncumul, Rhoobs, Rhotot, rho_J...) of one parity block."""
+    rows = []
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) < 6:
+            continue
+        try:
+            rows.append([float(x) for x in parts])
+        except ValueError:
+            continue
+    return rows
+
+
+def read_talys_nld(path: str, n_spins: int = 50) -> HFBRecord:
+    """
+    Read a TALYS `filedensity y` table (nldZZZAAA.tab) into an HFBRecord.
+
+    The file has the RIPL-3 layout of one isotope: a positive-parity block
+    and a negative-parity block, each introduced by a banner such as
+    "Z= 12 A= 22: Positive-Parity Spin-dependent Level Density [MeV-1] for
+    Mg 22 and ldmodel= 1", with rows
+
+        U  T  NCUMUL  RHOOBS  RHOTOT  rho_J (J = 0 or 1/2, 1 or 3/2, ...)
+
+    where U is the excitation energy Ex (MeV; the model's own back-shift or
+    constant-temperature E0 is applied inside TALYS), RHOOBS = sum_J rho_J is
+    the level density of that parity and rho_J are level densities per MeV
+    (not state densities). TALYS writes 30 spin columns on the same spin
+    grid as `spin_grid`; they are zero-padded to `n_spins`. Header fields
+    the HFB banner carries (B, hw, beta) are NaN.
+    """
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        raw = [ln.rstrip("\n") for ln in f]
+    starts = _isotope_block_starts(raw)
+    keys = sorted(starts)
+    isotopes = sorted({a for (a, _) in keys})
+    if len(isotopes) != 1 or len(keys) != 2:
+        raise ValueError(f"{path} is not a TALYS nld table of one isotope "
+                         f"(found blocks {keys}).")
+    A = isotopes[0]
+    pos_start, neg_start = starts[(A, +1)], starts[(A, -1)]
+    Z = int(_BANNER_ZA.search(raw[pos_start]).group(1))
+
+    def block(begin: int, end: int, parity: int) -> HFBBlock:
+        rows = _talys_rows(raw[begin + 1:end])
+        if not rows:
+            raise ValueError(f"No data rows in the {'+' if parity > 0 else '-'} block of {path}.")
+        width = min(len(r) for r in rows)
+        arr = np.array([r[:width] for r in rows], dtype=float)
+        rhoJ = arr[:, 5:]
+        if rhoJ.shape[1] > n_spins:
+            raise ValueError(f"{path} has {rhoJ.shape[1]} spin columns; more than {n_spins}.")
+        rhoJ = np.pad(rhoJ, ((0, 0), (0, n_spins - rhoJ.shape[1])))
+        return HFBBlock(parity=parity, U=arr[:, 0], T=arr[:, 1], Ncumul=arr[:, 2],
+                        Rho_level=arr[:, 3], Rho_state=arr[:, 4], rho_J=rhoJ)
+
+    if pos_start < neg_start:
+        positive = block(pos_start, neg_start, +1)
+        negative = block(neg_start, len(raw), -1)
+    else:
+        negative = block(neg_start, pos_start, -1)
+        positive = block(pos_start, len(raw), +1)
+    if not np.array_equal(positive.U, negative.U):
+        raise ValueError(f"Parity blocks of {path} have different energy grids.")
+    header = HFBHeader(Z=Z, A=A, B=float("nan"), hw=float("nan"),
+                       beta2=float("nan"), beta3=float("nan"), beta4=float("nan"))
+    return HFBRecord(header=header, positive=positive, negative=negative)
+
+
+def talys_nld_ldmodel(path: str) -> Optional[int]:
+    """The `ldmodel= N` a TALYS nld table states in its banner (None if absent)."""
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        for ln in f:
+            m = _TALYS_LDMODEL.search(ln)
+            if m:
+                return int(m.group(1))
+    return None
+
 # ---- optional: spin grid & index helpers ----
 def spin_grid(A: int) -> np.ndarray:
     """

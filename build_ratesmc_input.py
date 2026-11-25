@@ -15,6 +15,7 @@ from nucres.physics import MASS_PROTON
 from nucres.ratesmc_export import (
     RatesMCExportOptions,
     render_rows,
+    resonances_to_rows,
     resonant_header_line,
 )
 from nucres.read_qvals import (
@@ -491,14 +492,16 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
                        compound: Tuple[int, int], template_path: Path):
     """
     FinalStateModel for summing exit widths over discrete levels (TALYS/RIPL
-    level files) and the HFB continuum of the final nucleus.
+    level files) and the level-density continuum of the final nucleus (HFB
+    or TALYS, per --level-density-source).
     """
     import numpy as np
     from extract_resonance_data import load_reaction_params
     from nucres.final_states import (
         FinalStateModel, default_levels_dir, discrete_final_states, hfb_continuum,
+        residual_cor_path,
     )
-    from nucres.hfb_adapter import load_hfb_record, resolve_density_paths
+    from nucres.hfb_adapter import load_level_density_record
 
     kind = exit_settings.get("exit_kind")
     if kind is None:
@@ -515,12 +518,19 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
         final_Z, final_A = residual
     else:
         final_Z, final_A = compound
-    tab, cor = resolve_density_paths(final_Z, data_root=args.data_root)
-    record = load_hfb_record(str(tab), str(cor) if cor else None, A=final_A,
-                             use_corrections=getattr(args, "hfb_corrections", False),
-                             warn_if_ignored=False,
-                             level_density_jpi=getattr(args, "level_density_jpi", "hfb"),
-                             spin_cutoff_sigma2=getattr(args, "spin_cutoff_sigma2", None))
+    source = getattr(args, "level_density_source", "hfb")
+    record, ld_info = load_level_density_record(
+        final_Z, final_A, source=source, data_root=args.data_root,
+        talys_ld_dir=getattr(args, "talys_ld_dir", None),
+        use_hfb_corrections=getattr(args, "hfb_corrections", False),
+        level_density_jpi=getattr(args, "level_density_jpi", "hfb"),
+        spin_cutoff_sigma2=getattr(args, "spin_cutoff_sigma2", None))
+    # The RIPL-3 .cor file also gives n_high, the last level of the complete
+    # discrete scheme; use it whatever the continuum source.
+    cor = ld_info["cor_path"]
+    if cor is None:
+        from nucres.config import resolve_data_root
+        cor = residual_cor_path(args.data_root or resolve_data_root(), final_Z)
     levels, E_cut = discrete_final_states(str(levels_dir), final_Z, final_A,
                                           str(cor) if cor else None)
     E_r_max = float(args.E_max_mev)
@@ -550,8 +560,13 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
             gamma2_mean_eV=float(args.Gamma_o_mean_eV))
     else:
         model = FinalStateModel(**common, compound_record=record, compound_A=final_A)
+    model.level_density_info = {
+        "Z": final_Z, "A": final_A, "source": ld_info["source"],
+        "table": ld_info["tab_path"], "cor_path": cor,
+        "corrections_applied": ld_info["corrections_applied"],
+    }
     print(f"Summed exit widths: {len(levels)} discrete levels of Z={final_Z} A={final_A} "
-          f"up to {E_cut:.3f} MeV, HFB continuum above "
+          f"up to {E_cut:.3f} MeV, {ld_info['source']} continuum ({ld_info['tab_path']}) above "
           f"({continuum.U.size} bins of {getattr(args, 'continuum_dU', 0.1)} MeV).")
     return model
 
@@ -570,9 +585,15 @@ def _convert_reduced_to_partial_widths(
     spacing_eV=None,
     gamma_i_mean_eV: Optional[float] = None,
     gamma_o_mean_eV: Optional[float] = None,
+    entrance_wigner_eV: Optional[float] = None,
 ):
     """
     Partial widths Gamma = 2 gamma^2 P_l(E) from the sampled reduced widths.
+
+    With `entrance_wigner_eV` (hbar^2 / (mu R^2) of the entrance channel),
+    each resonance also gets its entrance theta^2 = gamma^2 / gamma_W^2 (after
+    any unitarity scaling below) in `theta2_i`, for the hybrid integration
+    rule of the export.
 
     With `unitarity_limit` T, the mean reduced width of a channel is scaled
     down where the input mean would give a transmission 2 pi <Gamma> / D above
@@ -605,10 +626,13 @@ def _convert_reduced_to_partial_widths(
 
         z1, a1 = projectile
         zt, at = target
+        theta2 = None
         if None not in (z1, a1, zt, at):
             p1 = penetrability_P_l_mev(l1, z1, zt, a1, at, er_mev, r0)
             f1 = unitarity_factor(p1, gamma_i_mean_eV, res)
             n_scaled_in += f1 < 1.0
+            if entrance_wigner_eV:
+                theta2 = g1 * f1 / entrance_wigner_eV
             g1 = 2.0 * g1 * p1 * f1
 
         z2, a2 = ejectile
@@ -620,12 +644,34 @@ def _convert_reduced_to_partial_widths(
             n_scaled_out += f2 < 1.0
             g2 = 2.0 * g2 * p2 * f2
 
-        converted.append(replace(res, Gamma_i=g1, Gamma_o=g2))
+        converted.append(replace(res, Gamma_i=g1, Gamma_o=g2, theta2_i=theta2))
     if unitarity_limit:
         print(f"Unitarity limit T <= {unitarity_limit:g}: scaled the mean reduced width of "
               f"{n_scaled_in} of {len(converted)} entrance channels"
               + (f" and {n_scaled_out} exit channels." if convert_exit else "."))
     return converted
+
+
+def _entrance_wigner_eV(args, template_path: Path, opts) -> Optional[float]:
+    """
+    Entrance Wigner limit hbar^2/(mu R^2) (eV) for the theta^2 integration
+    criterion: --entrance-wigner-eV, else --cluster-wigner-eV, else from the
+    template's masses and R0 (as tesseract.py computes it). None when the
+    criterion cannot select anything (no width cutoff, or theta2_min = inf).
+    """
+    if opts.int_width_cutoff is None or not math.isfinite(opts.int_theta2_min):
+        return None
+    for name in ("entrance_wigner_eV", "cluster_wigner_eV"):
+        value = getattr(args, name, None)
+        if value is not None:
+            if not value > 0.0:
+                raise ValueError(f"--{name.replace('_', '-')} must be positive.")
+            return float(value)
+    from extract_resonance_data import load_reaction_params
+    from nucres.physics import wigner_limit_eV
+
+    rx = load_reaction_params(template_path)
+    return wigner_limit_eV(rx.M_proj, rx.M_targ, rx.R0_fm)
 
 
 def _exf_open_as_written(E_r_keV: float, Exf_keV: float, q_keV: float, opts) -> float:
@@ -877,13 +923,16 @@ def build_ratesmc_input(args) -> None:
                         if getattr(args, "hfb_correction", None) else None),
         level_density_jpi=getattr(args, "level_density_jpi", "hfb"),
         spin_cutoff_sigma2=getattr(args, "spin_cutoff_sigma2", None),
+        level_density_source=getattr(args, "level_density_source", "hfb"),
+        talys_ld_dir=getattr(args, "talys_ld_dir", None),
         **_cluster_settings(args),
     )
     try:
         generated = synthesize_sigma_from_hfb(cfg)
     except FileNotFoundError as exc:
         raise FileNotFoundError(
-            f"Unable to load or download the HFB level-density file for Z={Z_val}: {exc}"
+            f"Unable to load or download the {cfg.level_density_source} level-density "
+            f"file for Z={Z_val}, A={A_val}: {exc}"
         ) from exc
 
     opts = RatesMCExportOptions(
@@ -895,6 +944,8 @@ def build_ratesmc_input(args) -> None:
         exf_keV=args.exf_kev,
         int_flag=args.int_flag,
         int_width_cutoff=getattr(args, 'int_width_cutoff', None),
+        int_theta2_min=float(getattr(args, 'int_theta2_min', 0.1)),
+        int_lowest_n=int(getattr(args, 'int_lowest_n', 20)),
         include_g3=args.include_g3,
         include_corr_frac=include_corr_frac,
         corr_frac_value=0,
@@ -941,10 +992,12 @@ def build_ratesmc_input(args) -> None:
     if unitarity_limit is not None and not unitarity_limit > 0.0:
         raise ValueError("--unitarity-limit must be positive.")
     n_closed = 0
+    final_state_ld = None
     if summed:
         import numpy as np
         model = _final_state_model(metadata, args, exit_settings,
                                    (Z_val, A_val), template_path)
+        final_state_ld = getattr(model, "level_density_info", None)
         rng = np.random.default_rng(None if args.seed is None else [int(args.seed), 1])
         spacing = _spacing_lookup(generated) if unitarity_limit else None
         summed_res = []
@@ -974,8 +1027,14 @@ def build_ratesmc_input(args) -> None:
         spacing_eV=_spacing_lookup(generated) if unitarity_limit else None,
         gamma_i_mean_eV=float(args.Gamma_i_mean_eV),
         gamma_o_mean_eV=float(args.Gamma_o_mean_eV),
+        entrance_wigner_eV=_entrance_wigner_eV(args, template_path, opts),
     )
     rows, widths = render_rows(export_resonances, opts)
+    n_int = sum(row.Int for row in resonances_to_rows(export_resonances, opts))
+    if opts.int_width_cutoff is not None:
+        print(f"Hybrid integration rule (Gamma/E > {opts.int_width_cutoff:g}, "
+              f"theta^2 >= {opts.int_theta2_min:g}, lowest {opts.int_lowest_n}): "
+              f"Int = 1 for {n_int} of {len(rows)} resonances.")
     header_line = resonant_header_line(widths, opts)
     inject_rows(
         template_path,
@@ -1021,8 +1080,15 @@ def build_ratesmc_input(args) -> None:
         "common": {
             "exit_width_model": "summed" if summed else "ground-state",
             "unitarity_limit": unitarity_limit,
+            "integration_rule": {
+                "int_flag": opts.int_flag,
+                "int_width_cutoff": opts.int_width_cutoff,
+                "int_theta2_min": opts.int_theta2_min,
+                "int_lowest_n": opts.int_lowest_n,
+            },
             "levels_dir": str(args.levels_dir) if getattr(args, "levels_dir", None) is not None else None,
             "continuum_dU": getattr(args, "continuum_dU", 0.1),
+            "final_state_level_density": final_state_ld,
             "compound_nucleus": {
                 "Z": Z_val,
                 "Z_source": "explicit (--Z)" if args.Z is not None else "auto-inferred from template",
@@ -1038,7 +1104,7 @@ def build_ratesmc_input(args) -> None:
                 "J_source": (
                     "explicit (--J)" if args.J is not None
                     else "auto-inferred from template" if metadata.J is not None
-                    else "sampled per-resonance from HFB (--sample-J)" if args.sample_J
+                    else "sampled per-resonance from the level density (--sample-J)" if args.sample_J
                     else "fallback: parity-of-A guess (0.5 odd-A / 0.0 even-A)"
                 ),
             },
@@ -1085,6 +1151,7 @@ def build_ratesmc_input(args) -> None:
             "n_closed_final_states": n_closed,
             "seed": args.seed,
             "n_resonances_generated": count,
+            "n_int_numerical": n_int,
             "n_drawn": level_density_run["n_drawn"],
             "n_spacing_ladders": level_density_run["n_spacing_ladders"],
             "cluster_states": level_density_run["cluster_states"],
@@ -1190,7 +1257,25 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         '--int-width-cutoff', type=float, default=None,
         help='Optional width/energy threshold for numerical integration; '
-             'overrides --int-flag for positive-energy resonances. Not an accuracy bound.',
+             'overrides --int-flag for positive-energy resonances. Not an accuracy bound. '
+             'With it set, a resonance is also integrated numerically when '
+             '--int-theta2-min or --int-lowest-n selects it.',
+    )
+    p.add_argument(
+        '--int-theta2-min', type=float, default=0.1,
+        help='With --int-width-cutoff: also integrate numerically every resonance whose '
+             'entrance dimensionless reduced width theta^2 = gamma^2 / (hbar^2/(mu R^2)) '
+             'is at least this (default 0.1; inf disables).',
+    )
+    p.add_argument(
+        '--int-lowest-n', type=int, default=20,
+        help='With --int-width-cutoff: also integrate numerically the N lowest-energy '
+             'positive-energy resonances (default 20; 0 disables).',
+    )
+    p.add_argument(
+        '--entrance-wigner-eV', type=float, default=None,
+        help='Entrance Wigner limit hbar^2/(mu R^2) in eV for --int-theta2-min '
+             '(default: --cluster-wigner-eV, else computed from the template masses and R0).',
     )
     p.add_argument(
         "--include-g3",
@@ -1285,6 +1370,27 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Constant spin-cutoff sigma^2 for --level-density-jpi equilibrated "
              "(default: RIPL-3 BSFG systematic).",
+    )
+    p.add_argument(
+        "--level-density-source",
+        choices=("hfb", "talys_ld1", "talys_ld2"),
+        default="hfb",
+        help=(
+            "Level densities of the compound ladder (and its spacings for "
+            "--unitarity-limit) and of the summed-exit final nucleus: 'hfb' "
+            "(default) the RIPL-3 HFB tables; 'talys_ld1' / 'talys_ld2' the "
+            "TALYS ldmodel 1 (constant temperature + Fermi gas) / 2 "
+            "(back-shifted Fermi gas) tables with TALYS's own J^pi split. The "
+            "TALYS sources ignore --hfb-corrections and reject --hfb-correction "
+            "and --level-density-jpi equilibrated."
+        ),
+    )
+    p.add_argument(
+        "--talys-ld-dir",
+        type=Path,
+        default=None,
+        help="Directory of the TALYS tables, holding talys-ld<N>/nldZZZAAA.tab "
+             "(default: the checked-in data/densities).",
     )
     p.add_argument(
         "--A",
