@@ -946,6 +946,7 @@ def build_ratesmc_input(args) -> None:
         int_width_cutoff=getattr(args, 'int_width_cutoff', None),
         int_theta2_min=float(getattr(args, 'int_theta2_min', 0.1)),
         int_lowest_n=int(getattr(args, 'int_lowest_n', 20)),
+        int_min_width_ratio=float(getattr(args, 'int_min_width_ratio', 1e-12)),
         include_g3=args.include_g3,
         include_corr_frac=include_corr_frac,
         corr_frac_value=0,
@@ -1271,6 +1272,12 @@ def parse_args() -> argparse.Namespace:
         '--int-lowest-n', type=int, default=20,
         help='With --int-width-cutoff: also integrate numerically the N lowest-energy '
              'positive-energy resonances (default 20; 0 disables).',
+    )
+    p.add_argument(
+        '--int-min-width-ratio', type=float, default=1e-12,
+        help='With --int-width-cutoff: the theta^2 and lowest-n criteria only apply '
+             'to resonances with Gamma_tot/E_r at least this (default 1e-12); RatesMC '
+             'cannot integrate narrower peaks in reasonable time.',
     )
     p.add_argument(
         '--entrance-wigner-eV', type=float, default=None,

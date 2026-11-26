@@ -41,6 +41,12 @@ class RatesMCExportOptions:
         Lowest-energy criterion of the hybrid rule (default 20): the
         resonances that set the rate at the lowest temperatures. 0 disables
         it; with both disabled the rule is the width/energy cutoff alone.
+    int_min_width_ratio : float
+        Floor on (Gamma_i + Gamma_o + Gamma_3)/E_r below which the theta^2 and
+        lowest-energy criteria do not apply (default 1e-12). RatesMC's numerical
+        integration does not finish for such extremely narrow peaks (e.g. a
+        J = 10 state with Gamma ~ 3e-14 eV at 0.7 MeV ran > 12 h), and their
+        tails are negligible.
     include_g3 : bool
         Whether the optional third-width columns should be retained.
     include_corr_frac : bool
@@ -80,6 +86,7 @@ class RatesMCExportOptions:
     # Hybrid-rule criteria added to the width cutoff (see docstring)
     int_theta2_min: float = 0.1
     int_lowest_n: int = 20
+    int_min_width_ratio: float = 1e-12
     # Whether to keep G3 columns; when False, G3 and DG3 are zeroed
     include_g3: bool = False
     # Include Corr/Frac column when template expects it.
@@ -104,6 +111,8 @@ class RatesMCExportOptions:
             raise ValueError('int_theta2_min must be nonnegative (inf disables it)')
         if int(self.int_lowest_n) != self.int_lowest_n or self.int_lowest_n < 0:
             raise ValueError('int_lowest_n must be a nonnegative integer')
+        if not self.int_min_width_ratio >= 0:
+            raise ValueError('int_min_width_ratio must be nonnegative')
 
 
 @dataclass
@@ -264,7 +273,8 @@ def resonance_to_row(res: Resonance, opts: RatesMCExportOptions,
         width_energy_ratio = (G1 + G2 + G3) / res.E_r
         broad = width_energy_ratio > opts.int_width_cutoff
         clustered = res.theta2_i is not None and res.theta2_i >= opts.int_theta2_min
-        integration_flag = 1 if (broad or clustered or among_lowest) else 0
+        integrable = width_energy_ratio >= opts.int_min_width_ratio
+        integration_flag = 1 if (broad or (integrable and (clustered or among_lowest))) else 0
 
     return RatesMCRow(
         Ecm=Ecm_keV,

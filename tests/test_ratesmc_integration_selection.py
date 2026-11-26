@@ -81,6 +81,19 @@ class HybridIntegrationRuleTest(unittest.TestCase):
                                 int_lowest_n=0), old)
         self.assertNotEqual(_flags(res, int_width_cutoff=0.01), old)
 
+    def test_extremely_narrow_resonances_stay_analytical(self):
+        # A ~3e-14 eV total width at 0.7 MeV (Gamma/E ~ 4e-20) hung RatesMC's
+        # numerical integration for > 12 h: the theta^2 and lowest-n criteria
+        # must not force such a row to Int = 1.
+        from nucres.resonance import Resonance
+        tiny = Resonance(E_r=7.0e5, J=10.0, s1=0.0, s2=0.0, m1=1.0, m2=1.0,
+                         Gamma_i=1.0e-14, Gamma_o=2.0e-14, theta2_i=0.5)
+        self.assertEqual(_flags([tiny], int_width_cutoff=0.01), [0])
+        self.assertEqual(_flags([tiny], int_width_cutoff=0.01, int_min_width_ratio=0.0), [1])
+        with self.assertRaises(ValueError):
+            from nucres.ratesmc_export import RatesMCExportOptions
+            RatesMCExportOptions(int_min_width_ratio=-1.0)
+
     def test_without_a_cutoff_int_flag_rules(self):
         res = [_res(100.0, theta2=0.9), _res(200.0)]
         self.assertEqual(_flags(res, int_flag=0), [0, 0])
