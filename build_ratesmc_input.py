@@ -586,6 +586,8 @@ def _convert_reduced_to_partial_widths(
     gamma_i_mean_eV: Optional[float] = None,
     gamma_o_mean_eV: Optional[float] = None,
     entrance_wigner_eV: Optional[float] = None,
+    entrance_l_values=None,
+    entrance_penetrability=None,
 ):
     """
     Partial widths Gamma = 2 gamma^2 P_l(E) from the sampled reduced widths.
@@ -600,7 +602,18 @@ def _convert_reduced_to_partial_widths(
     T: <gamma^2> -> min(<gamma^2>, T D / (4 pi P_l)), D being the spacing of the
     resonance's own J^pi sequence (`spacing_eV(res)`). Each sampled width is
     scaled by the same factor, so its Porter-Thomas fluctuation is kept. At low
-    energies (small P_l, large D) the input mean is used unchanged.
+    energies (small P_l, large D) the input mean is used unchanged. The
+    entrance mean is the resonance's own `Gamma_i_mean` when the generator set
+    one (strength-function model, summed-l factor), else `gamma_i_mean_eV`.
+    Cluster-boosted widths are scaled by their level's statistical factor.
+
+    With `entrance_l_values` (res -> allowed entrance l, for the summed-l
+    model) and more than one l, the entrance mean carries the summed
+    transmission T = 4 pi <gamma^2>_L1 P_L1 / D = sum_l T_l with
+    T_l proportional to P_l(E_r); the cap then applies per l,
+    T -> sum_l min(T_l, T_max), so a J^pi formed by n open l can reach n T_max.
+    `entrance_penetrability` ((l, E_MeV) -> P_l, e.g. the generator's
+    interpolator) gives the P_l of that split; default: exact Coulomb P_l.
     """
     projectile = (metadata.proj_Z, _mass_number_from_token(metadata.proj_A_token))
     target = (metadata.Z, _mass_number_from_token(metadata.targ_A_token))
@@ -615,8 +628,36 @@ def _convert_reduced_to_partial_widths(
             return 1.0
         return min(1.0, unitarity_limit * D / (4.0 * np.pi * P * mean_eV))
 
+    pen_cache = {}
+
+    def entrance_P(l, E_mev):
+        key = (l, E_mev)
+        if key not in pen_cache:
+            pen_cache[key] = float(entrance_penetrability(l, E_mev)) if entrance_penetrability \
+                else penetrability_P_l_mev(l, z1, zt, a1, at, E_mev, r0)
+        return pen_cache[key]
+
+    def entrance_factor(P1, l1, res, er_mev):
+        mean_eV = res.Gamma_i_mean if res.Gamma_i_mean is not None else gamma_i_mean_eV
+        ls = entrance_l_values(res) if entrance_l_values is not None else None
+        if not ls or len(ls) < 2 or l1 not in ls:
+            return unitarity_factor(P1, mean_eV, res)
+        if not (unitarity_limit and spacing_eV is not None and mean_eV and P1 > 0.0):
+            return 1.0
+        D = spacing_eV(res)
+        if not np.isfinite(D):
+            return 1.0
+        P = np.array([entrance_P(l, er_mev) for l in ls])
+        T_tot = 4.0 * np.pi * P1 * mean_eV / D
+        if not (T_tot > 0.0 and P.sum() > 0.0):
+            return 1.0
+        T_l = T_tot * P / P.sum()
+        return float(np.minimum(T_l, unitarity_limit).sum() / T_tot)
+
     converted = []
     n_scaled_in = n_scaled_out = 0
+    z1, a1 = projectile
+    zt, at = target
     for res in resonances:
         er_mev = max(res.E_r, 0.0) * 1e-6
         g1 = res.Gamma_i
@@ -624,12 +665,10 @@ def _convert_reduced_to_partial_widths(
         l1 = res.L1 if res.L1 is not None else l1_default
         l2 = res.L2 if res.L2 is not None else l2_default
 
-        z1, a1 = projectile
-        zt, at = target
         theta2 = None
         if None not in (z1, a1, zt, at):
             p1 = penetrability_P_l_mev(l1, z1, zt, a1, at, er_mev, r0)
-            f1 = unitarity_factor(p1, gamma_i_mean_eV, res)
+            f1 = entrance_factor(p1, l1, res, er_mev)
             n_scaled_in += f1 < 1.0
             if entrance_wigner_eV:
                 theta2 = g1 * f1 / entrance_wigner_eV
@@ -715,6 +754,66 @@ def _cluster_settings(args) -> dict:
         cluster_l_weights=tuple(weights) if weights else None,
         cluster_wigner_eV=args.cluster_wigner_eV,
     )
+
+
+def _entrance_settings(args, metadata: TemplateMetadata, template_path: Path,
+                       s1: float, s2: float, pi_intrinsic: int) -> dict:
+    """
+    HFBSamplerConfig keywords of the entrance-width model, plus the per-resonance
+    allowed-l callable for the cap ("_l_values", popped by the caller).
+
+    `--entrance-width-model strength_function` needs `--s-alpha`; the summed-l
+    factor (`--entrance-sum-l`) defaults to on with the strength-function model
+    and off with theta2. Penetrabilities use the same channel radius
+    (r0 = 1.25 fm, integer mass numbers) as the partial-width conversion.
+    """
+    model = str(getattr(args, "entrance_width_model", "theta2") or "theta2").strip().lower()
+    s_alpha = getattr(args, "s_alpha", None)
+    if model == "strength_function" and (s_alpha is None or not s_alpha > 0.0):
+        raise ValueError("--entrance-width-model strength_function needs --s-alpha > 0.")
+    if model == "theta2" and s_alpha is not None:
+        print("WARNING: --s-alpha is ignored with --entrance-width-model theta2.")
+    sum_l = getattr(args, "entrance_sum_l", None)
+    if sum_l is None:
+        sum_l = model == "strength_function"
+    out = dict(entrance_width_model=model,
+               entrance_strength=float(s_alpha) if model == "strength_function" else None,
+               entrance_sum_l=bool(sum_l))
+    theta2_max = getattr(args, "entrance_theta2_max", None)
+    if model == "strength_function" and theta2_max is not None:
+        wigner = getattr(args, "entrance_wigner_eV", None)
+        if wigner is None:
+            from extract_resonance_data import load_reaction_params
+            from nucres.physics import wigner_limit_eV
+            rx = load_reaction_params(template_path)
+            wigner = wigner_limit_eV(rx.M_proj, rx.M_targ, rx.R0_fm)
+        out.update(entrance_theta2_max=float(theta2_max), entrance_wigner_eV=float(wigner))
+    out["_l_values"] = None
+    if sum_l:
+        z1 = metadata.proj_Z
+        a1 = _mass_number_from_token(metadata.proj_A_token)
+        zt = metadata.Z
+        at = _mass_number_from_token(metadata.targ_A_token)
+        if None in (z1, a1, zt, at):
+            raise ValueError("--entrance-sum-l needs the projectile and target Z/A from the template.")
+        e_lo = max(float(args.E_min_mev), 1e-3)
+        e_hi = max(float(args.E_max_mev), e_lo) + 0.01
+        cache = {}
+
+        def pen(l: int, E_mev: float) -> float:
+            if l not in cache:
+                cache[l] = make_penetrability_interp(int(l), z1, zt, a1, at, r0=1.25,
+                                                     Emin_mev=e_lo, Emax_mev=e_hi)
+            return float(cache[l](E_mev))
+
+        from nucres.generator import _allowed_L_values
+
+        def l_values(res):
+            return _allowed_L_values(res.J, s1, s2, res.parity or 1, pi_intrinsic)
+
+        out["entrance_penetrability"] = pen
+        out["_l_values"] = l_values
+    return out
 
 
 def _spacing_lookup(generated):
@@ -887,6 +986,9 @@ def build_ratesmc_input(args) -> None:
         raise ValueError("The summed exit-width model requires auto_l2; use --exit-width-model ground-state with --no-auto-l2.")
     exit_settings = _exit_channel_settings(metadata, args)
     gen_exit = {"exit_kind": None} if summed else exit_settings
+    entrance = _entrance_settings(args, metadata, template_path, s1_val, s2_val,
+                                  int(projectile_parity) * int(target_parity))
+    entrance_l_values = entrance.pop("_l_values")
 
     cfg = HFBSamplerConfig(
         Z=Z_val,
@@ -926,6 +1028,7 @@ def build_ratesmc_input(args) -> None:
         level_density_source=getattr(args, "level_density_source", "hfb"),
         talys_ld_dir=getattr(args, "talys_ld_dir", None),
         **_cluster_settings(args),
+        **entrance,
     )
     try:
         generated = synthesize_sigma_from_hfb(cfg)
@@ -1029,6 +1132,8 @@ def build_ratesmc_input(args) -> None:
         gamma_i_mean_eV=float(args.Gamma_i_mean_eV),
         gamma_o_mean_eV=float(args.Gamma_o_mean_eV),
         entrance_wigner_eV=_entrance_wigner_eV(args, template_path, opts),
+        entrance_l_values=entrance_l_values,
+        entrance_penetrability=entrance.get("entrance_penetrability"),
     )
     rows, widths = render_rows(export_resonances, opts)
     n_int = sum(row.Int for row in resonances_to_rows(export_resonances, opts))
@@ -1081,6 +1186,13 @@ def build_ratesmc_input(args) -> None:
         "common": {
             "exit_width_model": "summed" if summed else "ground-state",
             "unitarity_limit": unitarity_limit,
+            "entrance_width_model": {
+                "model": entrance["entrance_width_model"],
+                "s_alpha": entrance["entrance_strength"],
+                "theta2_max": entrance.get("entrance_theta2_max"),
+                "sum_l": entrance["entrance_sum_l"],
+                "Gamma_i_mean_eV_theta2_model": float(args.Gamma_i_mean_eV),
+            },
             "integration_rule": {
                 "int_flag": opts.int_flag,
                 "int_width_cutoff": opts.int_width_cutoff,
@@ -1574,6 +1686,33 @@ def parse_args() -> argparse.Namespace:
             "(default: 1, preserving Porter-Thomas fluctuations). "
             "Use inf for no fluctuation."
         ),
+    )
+
+    p.add_argument(
+        "--entrance-width-model", choices=("theta2", "strength_function"), default="theta2",
+        help="Mean entrance reduced width: theta2 (default) uses --Gamma-i-mean-eV for every "
+             "level; strength_function uses <gamma^2> = s_alpha * D_Jpi(E_r), D_Jpi the "
+             "spacing of the level's own J^pi sequence (needs --s-alpha).",
+    )
+    p.add_argument(
+        "--s-alpha", type=float, default=None,
+        help="Entrance strength function s = <gamma^2>/D (dimensionless, R = 1.25 "
+             "(A1^1/3 + A2^1/3) fm) for --entrance-width-model strength_function.",
+    )
+    p.add_argument(
+        "--entrance-theta2-max", type=float, default=None,
+        help="Optional ceiling on the per-level mean theta^2 of the strength-function "
+             "model (default: none).",
+    )
+    p.add_argument(
+        "--entrance-sum-l", dest="entrance_sum_l", action="store_true", default=None,
+        help="Scale the statistical entrance mean of a J^pi formed by several l by "
+             "sum_l P_l(E_r)/P_L1(E_r) and cap each l separately (default: on with "
+             "strength_function, off with theta2).",
+    )
+    p.add_argument(
+        "--no-entrance-sum-l", dest="entrance_sum_l", action="store_false",
+        help="Disable the summed-l entrance factor.",
     )
 
     p.add_argument(

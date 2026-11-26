@@ -397,9 +397,15 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                               ('target_parity', '--target-parity'),
                               ('projectile_parity', '--projectile-parity'),
                               ('final_spin', '--final-spin'),
-                              ('final_parity', '--final-parity')):
+                              ('final_parity', '--final-parity'),
+                              ('entrance_width_model', '--entrance-width-model'),
+                              ('s_alpha', '--s-alpha'),
+                              ('entrance_theta2_max', '--entrance-theta2-max')):
                 if key in resonance:
                     cmd.extend([flag, resonance[key]])
+            if str(resonance.get('entrance_sum_l', 'auto')).strip().lower() != 'auto':
+                cmd.append("--entrance-sum-l" if _bool(resonance['entrance_sum_l'], False)
+                           else "--no-entrance-sum-l")
             if float(resonance.get('cluster_density', 0) or 0) > 0:
                 cmd.extend(["--cluster-density", resonance['cluster_density'],
                             "--cluster-wigner-eV", str(cluster_wigner)])

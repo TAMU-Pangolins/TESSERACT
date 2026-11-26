@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -139,6 +139,32 @@ class HFBSamplerConfig:
     cluster_wigner_eV : float or None
         Entrance Wigner limit hbar^2 / (mu R^2) in eV, converting theta^2 to
         the reduced widths sampled here. Required when clusters are on.
+    entrance_width_model : {"theta2", "strength_function"}
+        Mean of the Porter-Thomas entrance reduced width. `"theta2"` (default)
+        uses the constant `Gamma_i_mean_eV` (theta^2 gamma_W^2) for every level.
+        `"strength_function"` uses <gamma^2>_Jpi(E_r) = s D_Jpi(E_r) with the
+        constant strength function s = `entrance_strength` and D_Jpi = 1/rho_Jpi
+        the spacing of the level's own J^pi sequence (from the active level
+        density), so the average transmission 2 pi <Gamma>/D = 4 pi s P_l does
+        not grow with the level density. Needs `widths_are_reduced`.
+    entrance_strength : float or None
+        Dimensionless entrance strength function s = <gamma^2>/D (gamma^2 with
+        the channel radius R = r0 (A1^1/3 + A2^1/3) of the penetrabilities).
+    entrance_theta2_max : float or None
+        Optional ceiling on the per-level mean theta^2 = <gamma^2>/gamma_W^2 of
+        the strength-function model (needs `entrance_wigner_eV`); None (default)
+        applies none.
+    entrance_wigner_eV : float or None
+        Entrance Wigner limit hbar^2 / (mu R^2) in eV, for `entrance_theta2_max`.
+    entrance_sum_l : bool
+        If true, a J^pi that several entrance l can form (target spin != 0)
+        gets its statistical mean reduced width multiplied by
+        sum_l P_l(E_r) / P_L1(E_r) over the allowed l, so the width written
+        with the lowest l (L1, the only one RatesMC takes) carries the summed
+        transmission of all l at the resonance energy. Needs `auto_l1` and
+        `entrance_penetrability`. For a 0+ target (l = J unique) the factor is 1.
+    entrance_penetrability : callable or None
+        `(l, E_MeV) -> P_l` of the entrance channel, for `entrance_sum_l`.
     """
 
     Z: int
@@ -187,6 +213,42 @@ class HFBSamplerConfig:
     cluster_theta2_max: float = 2.0
     cluster_l_weights: Optional[Tuple[float, ...]] = None
     cluster_wigner_eV: Optional[float] = None
+    entrance_width_model: str = "theta2"
+    entrance_strength: Optional[float] = None
+    entrance_theta2_max: Optional[float] = None
+    entrance_wigner_eV: Optional[float] = None
+    entrance_sum_l: bool = False
+    entrance_penetrability: Optional[Callable[[int, float], float]] = None
+
+
+ENTRANCE_WIDTH_MODELS = ("theta2", "strength_function")
+
+
+def _check_entrance_model(config: "HFBSamplerConfig") -> str:
+    """Validate the entrance-width options; return the normalised model name."""
+    model = str(config.entrance_width_model).strip().lower()
+    if model not in ENTRANCE_WIDTH_MODELS:
+        raise ValueError(f"entrance_width_model must be one of {ENTRANCE_WIDTH_MODELS}; "
+                         f"got {config.entrance_width_model!r}.")
+    if model == "strength_function":
+        s = config.entrance_strength
+        if s is None or not (np.isfinite(s) and s > 0.0):
+            raise ValueError("entrance_width_model 'strength_function' needs a positive "
+                             "entrance_strength (s = <gamma^2>/D).")
+        if not config.widths_are_reduced:
+            raise ValueError("The strength-function entrance model needs reduced widths "
+                             "(widths_are_reduced=True).")
+        if config.entrance_theta2_max is not None:
+            if not config.entrance_theta2_max > 0.0:
+                raise ValueError("entrance_theta2_max must be positive.")
+            if not (config.entrance_wigner_eV and config.entrance_wigner_eV > 0.0):
+                raise ValueError("entrance_theta2_max needs entrance_wigner_eV > 0.")
+    if config.entrance_sum_l:
+        if not config.widths_are_reduced:
+            raise ValueError("entrance_sum_l needs reduced widths (widths_are_reduced=True).")
+        if config.entrance_penetrability is None:
+            raise ValueError("entrance_sum_l needs entrance_penetrability (l, E_MeV) -> P_l.")
+    return model
 
 
 # Salt of the cluster-state RNG stream: drawn from [seed, salt], independent of
@@ -549,6 +611,7 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
             "spacing_model must be either 'poisson' or 'wigner'; "
             f"got {config.spacing_model!r}."
         )
+    entrance_model = _check_entrance_model(config)
     parities = _selected_parities(config.pi)
     pi_intrinsic = int(config.projectile_parity) * int(config.target_parity)
 
@@ -725,6 +788,10 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
         and (config.exit_kind == "gamma" or config.final_parity is not None)
     )
     n_exit_forbidden = 0
+    strength = entrance_model == "strength_function"
+    per_level_mean = strength or config.entrance_sum_l
+    n_theta2_ceiling = 0
+    n_multi_l = 0
     for Er, c in levels:
         J_val, parity = channels[c]
         L1_val = (
@@ -736,6 +803,24 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
         if choose_L2 and L2_val is None and config.drop_exit_forbidden:
             n_exit_forbidden += 1
             continue
+        gamma_i_mean = float(config.Gamma_i_mean_eV)
+        if strength:
+            # <gamma^2>_Jpi(E_r) = s D_Jpi(E_r), D from the level's own sequence.
+            rho_c = float(np.interp(Er, E_mev, rho_matrix[:, c]))
+            gamma_i_mean = float(config.entrance_strength) * 1e6 / rho_c if rho_c > 0.0 else 0.0
+            if config.entrance_theta2_max is not None:
+                ceiling = float(config.entrance_theta2_max) * float(config.entrance_wigner_eV)
+                if gamma_i_mean > ceiling:
+                    gamma_i_mean = ceiling
+                    n_theta2_ceiling += 1
+        if config.entrance_sum_l and L1_val is not None:
+            ls = _allowed_L_values(J_val, config.s1, config.s2, parity, pi_intrinsic)
+            if len(ls) > 1:
+                P = [float(config.entrance_penetrability(int(l), float(Er))) for l in ls]
+                P1 = P[ls.index(L1_val)]
+                if P1 > 0.0:
+                    gamma_i_mean *= sum(P) / P1
+                    n_multi_l += 1
         resonance = Resonance(
             E_r=float(Er * 1e6),
             J=J_val,
@@ -743,11 +828,12 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
             s2=config.s2,
             m1=config.m1,
             m2=config.m2,
-            Gamma_i=pt_width(config.Gamma_i_mean_eV, config.Gamma_i_dof),
+            Gamma_i=pt_width(gamma_i_mean, config.Gamma_i_dof),
             Gamma_o=pt_width(config.Gamma_o_mean_eV, config.Gamma_o_dof),
             L1=L1_val,
             L2=L2_val,
             parity=parity,
+            Gamma_i_mean=gamma_i_mean if per_level_mean else None,
         )
         resonances.append(resonance)
         if not config.widths_are_reduced:
@@ -808,6 +894,12 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
             "beta4": record.header.beta4,
         },
         "sample_J": config.sample_J,
+        "entrance_width_model": entrance_model,
+        "entrance_strength": config.entrance_strength if strength else None,
+        "entrance_theta2_max": config.entrance_theta2_max if strength else None,
+        "n_entrance_theta2_ceiling": n_theta2_ceiling,
+        "entrance_sum_l": bool(config.entrance_sum_l),
+        "n_entrance_multi_l": n_multi_l,
         "cluster": None if cluster_info is None else {
             "density_per_MeV": config.cluster_density,
             "window_MeV": config.cluster_window_mev,

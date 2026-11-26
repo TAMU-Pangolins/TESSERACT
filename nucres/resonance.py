@@ -105,6 +105,11 @@ class Resonance:
     theta2_i : float or None
         Entrance dimensionless reduced width theta^2 = gamma^2 / (hbar^2 / (mu R^2)),
         when known; used only to choose RatesMC's per-resonance integration flag.
+    Gamma_i_mean : float or None
+        Mean of the Porter-Thomas draw of the entrance reduced width (eV) of
+        this level, when it depends on the level (the strength-function
+        entrance model and/or the summed-l factor); None means the global
+        mean (`Gamma_i_mean_eV`). Used by the unitarity cap.
     """
 
     E_r: float  # eV
@@ -121,6 +126,7 @@ class Resonance:
     parity: Optional[int] = None
     Exf_keV: Optional[float] = None  # populated final-state excitation energy, keV
     theta2_i: Optional[float] = None  # entrance theta^2 (export Int selection only)
+    Gamma_i_mean: Optional[float] = None  # per-level PT mean of the entrance reduced width, eV
 
 
 def channel_radius_fm(A1, A2, r0=1.25):

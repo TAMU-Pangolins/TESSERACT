@@ -57,9 +57,13 @@ template's Resonant Contribution table, once per run.
 | `auto_l2` | `true` | Ground-state model: lowest exit l (particle) or multipolarity (gamma) allowed by the resonance, ejectile and final-state J^pi; resonances that cannot decay are dropped. `false` uses the fixed `l2` (ground-state model only; the summed model needs it `true`). |
 | `l2`, `l3` | `1`, `0` | Fixed exit l (with `auto_l2 = false`) and spectator l. |
 | `final_spin`, `final_parity` | NUBASE ground state of the residual (compound for gamma exits) | Final state for the ground-state model. |
-| `mean_i` | `0.018` | Mean entrance reduced width as a fraction of the Wigner limit γ_W² = ħ²/(μR²) of projectile + target (template masses in u and R0), the convention of Pogrebnyak et al. (eq. 1) and RatesMC. 0.018 ± 0.002 is the mean α-particle reduced width of Pogrebnyak et al., PRC 88, 015808 (2013), for A = 28–40, nearly independent of A and J^π (strong α-cluster states excluded); the earlier default 0.010 was the preliminary value of Longland et al. (2010). |
+| `mean_i` | `0.018` | `entrance_width_model = theta2` only (also the cluster/θ² convention). Mean entrance reduced width as a fraction of the Wigner limit γ_W² = ħ²/(μR²) of projectile + target (template masses in u and R0), the convention of Pogrebnyak et al. (eq. 1) and RatesMC. 0.018 ± 0.002 is the mean α-particle reduced width of Pogrebnyak et al., PRC 88, 015808 (2013), for A = 28–40, nearly independent of A and J^π (strong α-cluster states excluded); the earlier default 0.010 was the preliminary value of Longland et al. (2010). |
+| `entrance_width_model` | `theta2` | Mean of the Porter–Thomas entrance reduced width. `theta2` (default, unchanged behaviour): ⟨γ²⟩ = `mean_i` γ_W² for every level. `strength_function`: ⟨γ²⟩_Jπ(E_r) = `s_alpha` · D_Jπ(E_r), with D_Jπ = 1/ρ_Jπ the spacing of the level's own J^π sequence from the active `level_density_source`, so the average transmission 2π⟨Γ⟩/D = 4π s P_l no longer grows with the level density. Opt-in until validated with RatesMC; see *Entrance-width model* below. |
+| `s_alpha` | unset (required by `strength_function`) | Entrance strength function s = ⟨γ²⟩/D (dimensionless; γ² with R = 1.25 (A₁^⅓ + A₂^⅓) fm as for `mean_i`). Recommended for α: `0.09` (Pogrebnyak et al. α sequences, A = 28–40; see below). |
+| `entrance_sum_l` | `auto` | `true`: a J^π that several entrance l can form (target spin ≠ 0, e.g. ²³Na, ²⁷Al, ³⁹K 3/2⁺ or 5/2⁺) gets its statistical mean reduced width multiplied by Σ_l P_l(E_r)/P_lmin(E_r), so the width written with the lowest l (L1, the only one RatesMC takes) carries the transmission of all allowed l at the resonance energy, and `unitarity_limit` is applied per l. `auto` (default): on with `strength_function`, off with `theta2`. No effect for 0⁺ targets (l = J unique). |
+| `entrance_theta2_max` | unset | Optional ceiling on the per-level mean θ² = s D/γ_W² of the strength-function model, for sequences so sparse that s·D exceeds the Wigner limit. Off by default: for the α systems checked it never changes the average cross section. |
 | `mean_o` | `0.0045` | Particle exits: mean exit reduced width as a fraction of the Wigner limit ħ²/(μR²) of ejectile + residual (one value for every final state in the summed model). Gamma exits: the mean gamma width in eV in the ground-state model; unused in the summed model, where gamma widths come from strength functions (E1/M1/E2) and the HFB density. |
-| `unitarity_limit` | unset | Keep each particle channel's transmission 2π⟨Γ⟩/D at or below this value (e.g. `1`), with D the spacing of the resonance's own J^π sequence from the HFB density. Where `mean_i`/`mean_o` would exceed it, the mean reduced width becomes T·D/(4πP_l); each sampled width is scaled by the same factor, so its fluctuation is kept. Below the crossover (low energies, small P_l, large D) the input mean is unchanged. Without it, a fixed fraction of the Wigner limit puts more strength into every level as the level density rises, and the summed Breit-Wigner cross section can exceed the unitarity limit at higher energies. Summed exit model: applied to each final state. |
+| `unitarity_limit` | unset | Keep each particle channel's transmission 2π⟨Γ⟩/D at or below this value (e.g. `1`), with D the spacing of the resonance's own J^π sequence from the HFB density. Where `mean_i`/`mean_o` would exceed it, the mean reduced width becomes T·D/(4πP_l); each sampled width is scaled by the same factor, so its fluctuation is kept. Below the crossover (low energies, small P_l, large D) the input mean is unchanged. With `entrance_width_model = strength_function` the entrance mean is the level's own s·D_Jπ (times the `entrance_sum_l` factor), so T = 4π s P_l and the cap acts only above the barrier (4π s P_l > 1); with `entrance_sum_l` each allowed l is capped separately, so a J^π formed by n open l can reach n. Without it, a fixed fraction of the Wigner limit puts more strength into every level as the level density rises, and the summed Breit-Wigner cross section can exceed the unitarity limit at higher energies. Summed exit model: applied to each final state. |
 | `cluster_density` | `0` (off) | α-cluster component on top of the Porter-Thomas entrance widths: strong-α states per MeV. N ~ Poisson(density × window) states, each with an energy uniform in the window, an entrance l drawn with `cluster_l_weights` from the lowest l of the formable natural-parity J^π sequences, and θ² from a truncated log-normal; the nearest level of such a sequence (each level at most once) gets its entrance reduced width raised to max(current, θ² γ_W²), γ_W² = ħ²/(μR²). The level count is unchanged, and `unitarity_limit` still applies. A separate random stream (from `seed`) keeps the levels and Porter-Thomas widths identical with clusters on or off. The boosted levels (E, J^π, l, θ²) are recorded in the run metadata. Calibration from evaluated α widths, A = 18–40: about 1–3 per MeV within 3–4 MeV of the α threshold. |
 | `cluster_window_mev` | `4` | Cluster states lie between threshold and this energy (MeV), intersected with [`E_min_mev`, `E_max_mev`]. |
 | `cluster_theta2_median`, `cluster_sigma_ln`, `cluster_theta2_max` | `0.45`, `0.9`, `2` | Log-normal of the cluster θ² (median, log width), truncated above at the maximum. |
@@ -76,6 +80,70 @@ template's Resonant Contribution table, once per run.
 | `precision` | `3` | Mantissa digits of the non-Ecm columns. |
 | `n_sigma_points` | `4000` | Grid of the generator's own diagnostic sigma (not used downstream). |
 | `use_strength` | `false` | Also write omega-gamma; the widths are written either way. |
+
+### Entrance-width model: constant strength function
+
+With the default `theta2` model every level gets the same mean entrance
+reduced width, θ² γ_W² with θ² = `mean_i` = 0.018. The average transmission
+of a J^π sequence is then T = 2π⟨Γ⟩/D = 4π θ² γ_W² ρ_Jπ(E) P_l, i.e. the
+strength function s = ⟨γ²⟩/D = θ² γ_W² ρ_Jπ grows with the level density,
+by 10–100× between threshold and 10 MeV for α + A ≈ 20–40. TALYS's
+optical-model α transmission coefficients, read with the same P_l and R,
+imply instead s = T_l/(4π P_l) ≈ 0.03–0.12, nearly constant over seven
+systems (²²Ne, ²²Mg, ²³Na, ²⁸Si, ³⁰S, ³⁹K, ⁴⁰Ca + α), l = 0–6 and
+E_cm = 1.5–8 MeV. As a result the compound-formation cross section of the
+`theta2` model ranged from 0.2× (²⁸Si+α) to 15× (³⁹K+α) of TALYS's
+reaction cross section σ_R, while the radius, penetrabilities and cap were
+consistent. `entrance_width_model = strength_function` sets
+⟨γ²⟩_Jπ(E_r) = s · D_Jπ(E_r) for each level instead, which makes the mean
+T = 4π s P_l independent of the level density, as in the optical model.
+
+Order of operations per level: (1) the statistical Porter–Thomas width is
+drawn with mean s·D_Jπ(E_r) (times the `entrance_sum_l` factor for
+multi-l J^π); (2) the `cluster_*` component raises chosen levels to
+max(statistical draw, θ²_cluster γ_W²), θ²_cluster being an absolute value
+that the strength function does not rescale; (3) `unitarity_limit` scales
+each level by the factor computed from its statistical mean (cluster
+levels by their level's factor, as before). The `int_theta2_min` criterion
+sees the θ² actually written (after the cap). The exit width (`mean_o`) is
+unchanged.
+
+**Calibration of `s_alpha`, independent of TALYS.** Pogrebnyak et al.,
+PRC 88, 015808 (2013), Table I gives eleven α-particle level sequences in
+²⁸Si, ³²S, ³⁶Ar and ⁴⁰Ca (Ex ≈ 10–14.5 MeV, E_cm ≈ 3–5 MeV above the α
+threshold) with ⟨θ²⟩ (combined 0.018 ± 0.002). With their γ_W² convention
+(R = 1.25 (4^⅓ + A_t^⅓) fm, integer masses, the same as here) and the
+observed density of each sequence, ρ = N_true/ΔEx with N_true corrected for
+Porter–Thomas levels below θ²_min, s = ⟨θ²⟩ γ_W² ρ ranges from 0.045 to
+0.18 per sequence; the inverse-variance mean is 0.077 ± 0.009, the
+log-weighted (geometric) mean 0.105 (±10%), the unweighted mean
+0.099 ± 0.012 (s.d. 0.041, a sequence-to-sequence scatter of about ×1.5,
+χ²/dof ≈ 1.7). With the TALYS `ldmodel 1`/`2` densities instead of the
+observed ones s = 0.094/0.103 (inverse-variance) and 0.106/0.105
+(unweighted). The recommended value is **s_alpha = 0.09 ± 0.015** (the
+spread of these estimators; ±0.01 statistical). It lies inside the
+TALYS-implied 0.03–0.12, an independent consistency check. With it the
+expected σ_CN (the mean T per J^π, cap applied per l) is 0.9–1.3× TALYS σ_R
+for all seven systems at 1.5–10 MeV with `alphaomp 1`, and 0.9–1.9× with
+the default `alphaomp 6` except ³⁹K+α and ⁴⁰Ca+α below 3 MeV (2.5–2.7×),
+where the two TALYS α potentials themselves differ by 2.1–2.9×. With a
+constant s the expectation does not depend on the level density (`ld1` and
+`ld2` give the same mean σ_CN).
+
+**Targets with spin ≠ 0 (`entrance_sum_l`).** For ²³Na or ³⁹K (3/2⁺) a J^π
+is formed by two l (e.g. 3/2⁺ by l = 0 and 2). RatesMC takes one L1 per
+row, so writing only the lowest l undershoots TALYS by 0.6–0.8× above the
+barrier. `entrance_sum_l` keeps L1 = lowest l and multiplies its mean
+reduced width by Σ_l P_l(E_r)/P_lmin(E_r), so the mean partial width at
+E_r is 2 s D Σ_l P_l, the summed transmission; the cap is then applied per
+l, Σ_l min(T_l, T_max). This was preferred over drawing one l per level
+with probability ∝ P_l: that choice keeps neither the mean (it gives
+Σ P_l²/Σ P_l) nor the l that RatesMC needs for the energy dependence of a
+broad level, whereas scaling preserves the mean exactly and keeps the most
+penetrable l for the off-resonance energy dependence. The one-degree-of-freedom
+Porter–Thomas draw of the scaled width overstates the fluctuation of a sum
+over independent l channels (χ² with more degrees of freedom); the
+average cross section is unaffected.
 
 The template's upper-limit resonances (every *Upper Limits of Resonances*
 section) are removed from the generated inputs, since TESSERACT treats its
