@@ -29,6 +29,11 @@ Usage:
         --target 22Mg --projectile a --ejectile p --residual 25Al \
         --bin-width 0.2 0.5
 
+    # Use the same number of runs for every bin width (first N by run index):
+    python plot_talys_results_new.py \
+        --target 22Mg --projectile a --ejectile p --residual 25Al \
+        --bin-width 0.2 0.1 --runs 500
+
     # Skip the 95% interval and plot every run's ratio curve instead:
     python plot_talys_results_new.py \
         --target 22Mg --projectile a --ejectile p --residual 25Al --no-band
@@ -188,6 +193,17 @@ def parse_talys_opt_out(path: str) -> list[dict]:
 
     # One record per fit (re-runs append further blocks for the same fit).
     return keep_latest(records)
+
+
+def limit_runs(records: list[dict], n_runs: int) -> list[dict]:
+    """
+    Keep the first n_runs records in ascending run-index order (records with
+    no run index sort last), so bin widths can be compared with the same
+    number of runs. The run indices kept are whichever are present in the
+    file, so they need not be contiguous.
+    """
+    ordered = sorted(records, key=lambda r: (r["run_idx"] is None, r["run_idx"] or 0))
+    return ordered[:n_runs]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -486,6 +502,9 @@ def main():
                          help="Root outputs directory containing talys_opt/, resonances/, and plots/")
     parser.add_argument("--output-dir", default=None,
                          help="Directory to save plots (default: {base-dir}/plots)")
+    parser.add_argument("--runs", type=int, default=None,
+                         help="Use only the first N runs (in ascending run-index order) "
+                              "found for each bin width. Default: use every run.")
     parser.add_argument("--no-band", action="store_true",
                          help="Skip the 95%% interval calculation and instead plot every "
                               "run's individual ratio curve.")
@@ -504,6 +523,9 @@ def main():
     ratesmc_dir   = base_dir / "resonances" / reaction_slug / reaction
     output_dir    = Path(args.output_dir) if args.output_dir else base_dir / "plots"
     output_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.runs is not None and args.runs < 1:
+        sys.exit("--runs must be a positive integer.")
 
     if args.bin_width:
         bin_widths = args.bin_width
@@ -532,6 +554,11 @@ def main():
             print(f"  No records found — skipping")
             continue
         print(f"  Found {len(records)} run(s)")
+        if args.runs is not None:
+            records = limit_runs(records, args.runs)
+            idx = [r["run_idx"] for r in records if r["run_idx"] is not None]
+            span = f", run indices {min(idx)}-{max(idx)}" if idx else ""
+            print(f"  Using first {len(records)} run(s) (--runs {args.runs}{span})")
 
         result = compute_rate_ratios(records, str(npz_dir), str(ratesmc_dir), reaction)
         if result is None:
