@@ -400,7 +400,11 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                               ('final_parity', '--final-parity'),
                               ('entrance_width_model', '--entrance-width-model'),
                               ('s_alpha', '--s-alpha'),
-                              ('entrance_theta2_max', '--entrance-theta2-max')):
+                              ('entrance_theta2_max', '--entrance-theta2-max'),
+                              ('entrance_theta2_distribution', '--entrance-theta2-distribution'),
+                              ('empirical_sigma_w', '--empirical-sigma-w'),
+                              ('empirical_tau', '--empirical-tau'),
+                              ('empirical_block_mev', '--empirical-block-mev')):
                 if key in resonance:
                     cmd.extend([flag, resonance[key]])
             if str(resonance.get('entrance_sum_l', 'auto')).strip().lower() != 'auto':

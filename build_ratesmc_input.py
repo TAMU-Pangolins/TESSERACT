@@ -766,6 +766,9 @@ def _entrance_settings(args, metadata: TemplateMetadata, template_path: Path,
     factor (`--entrance-sum-l`) defaults to on with the strength-function model
     and off with theta2. Penetrabilities use the same channel radius
     (r0 = 1.25 fm, integer mass numbers) as the partial-width conversion.
+    `--entrance-theta2-distribution empirical` passes its log-normal widths and
+    block length through (unset ones keep the generator defaults); the
+    generator warns about a clipping ceiling or a cluster component.
     """
     model = str(getattr(args, "entrance_width_model", "theta2") or "theta2").strip().lower()
     s_alpha = getattr(args, "s_alpha", None)
@@ -788,6 +791,12 @@ def _entrance_settings(args, metadata: TemplateMetadata, template_path: Path,
             rx = load_reaction_params(template_path)
             wigner = wigner_limit_eV(rx.M_proj, rx.M_targ, rx.R0_fm)
         out.update(entrance_theta2_max=float(theta2_max), entrance_wigner_eV=float(wigner))
+    dist = str(getattr(args, "entrance_theta2_distribution", None) or "porter_thomas").strip().lower()
+    out["entrance_theta2_distribution"] = dist
+    if dist == "empirical":
+        for key in ("empirical_sigma_w", "empirical_tau", "empirical_block_mev"):
+            if getattr(args, key, None) is not None:
+                out[key] = float(getattr(args, key))
     out["_l_values"] = None
     if sum_l:
         z1 = metadata.proj_Z
@@ -1191,6 +1200,8 @@ def build_ratesmc_input(args) -> None:
                 "s_alpha": entrance["entrance_strength"],
                 "theta2_max": entrance.get("entrance_theta2_max"),
                 "sum_l": entrance["entrance_sum_l"],
+                "theta2_distribution": entrance["entrance_theta2_distribution"],
+                "empirical": level_density.get("entrance_theta2_empirical"),
                 "Gamma_i_mean_eV_theta2_model": float(args.Gamma_i_mean_eV),
             },
             "integration_rule": {
@@ -1703,6 +1714,27 @@ def parse_args() -> argparse.Namespace:
         "--entrance-theta2-max", type=float, default=None,
         help="Optional ceiling on the per-level mean theta^2 of the strength-function "
              "model (default: none).",
+    )
+    p.add_argument(
+        "--entrance-theta2-distribution", choices=("porter_thomas", "empirical"),
+        default="porter_thomas",
+        help="Distribution of the entrance reduced width about its mean: porter_thomas "
+             "(default) or empirical, Porter-Thomas times two mean-preserving log-normals "
+             "(per level, sigma --empirical-sigma-w; per J^pi energy block, sigma "
+             "--empirical-tau) fitted to measured alpha widths. Pair with "
+             "--entrance-theta2-max >= 0.5 (or none) and no cluster component.",
+    )
+    p.add_argument(
+        "--empirical-sigma-w", type=float, default=None,
+        help="Log width of the per-level empirical factor (default 0.8).",
+    )
+    p.add_argument(
+        "--empirical-tau", type=float, default=None,
+        help="Log width of the empirical envelope factor (default 0.6 sd-shell; 0.85 light).",
+    )
+    p.add_argument(
+        "--empirical-block-mev", type=float, default=None,
+        help="Energy block (MeV, from E_min) sharing one envelope factor per J^pi (default 2.5).",
     )
     p.add_argument(
         "--entrance-sum-l", dest="entrance_sum_l", action="store_true", default=None,

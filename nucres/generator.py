@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -153,7 +154,8 @@ class HFBSamplerConfig:
     entrance_theta2_max : float or None
         Optional ceiling on the per-level mean theta^2 = <gamma^2>/gamma_W^2 of
         the strength-function model (needs `entrance_wigner_eV`); None (default)
-        applies none.
+        applies none. With the empirical distribution it applies to the mean of
+        the chi-square draw after both log-normal factors.
     entrance_wigner_eV : float or None
         Entrance Wigner limit hbar^2 / (mu R^2) in eV, for `entrance_theta2_max`.
     entrance_sum_l : bool
@@ -165,6 +167,20 @@ class HFBSamplerConfig:
         `entrance_penetrability`. For a 0+ target (l = J unique) the factor is 1.
     entrance_penetrability : callable or None
         `(l, E_MeV) -> P_l` of the entrance channel, for `entrance_sum_l`.
+    entrance_theta2_distribution : {"porter_thomas", "empirical"}
+        Distribution of the entrance reduced width about its mean.
+        `"porter_thomas"` (default) is the chi-square draw alone.
+        `"empirical"` multiplies its mean by M * m, two mean-preserving
+        log-normal factors fitted to measured alpha widths: an envelope
+        ln M ~ N(-tau^2/2, tau^2) shared by every level of a J^pi sequence in
+        an energy block, and a per-level ln m ~ N(-sigma_w^2/2, sigma_w^2).
+        See `_EmpiricalTheta2`.
+    empirical_sigma_w : float
+        Log width sigma_w of the per-level factor m.
+    empirical_tau : float
+        Log width tau of the envelope factor M (0.6 sd-shell, 0.85 light).
+    empirical_block_mev : float
+        Length of the envelope blocks, counted from `E_min_mev`.
     """
 
     Z: int
@@ -219,9 +235,17 @@ class HFBSamplerConfig:
     entrance_wigner_eV: Optional[float] = None
     entrance_sum_l: bool = False
     entrance_penetrability: Optional[Callable[[int, float], float]] = None
+    entrance_theta2_distribution: str = "porter_thomas"
+    empirical_sigma_w: float = 0.8
+    empirical_tau: float = 0.6
+    empirical_block_mev: float = 2.5
 
 
 ENTRANCE_WIDTH_MODELS = ("theta2", "strength_function")
+ENTRANCE_THETA2_DISTRIBUTIONS = ("porter_thomas", "empirical")
+
+# Below this entrance_theta2_max the ceiling clips the empirical tail.
+EMPIRICAL_THETA2_MAX_WARN = 0.1
 
 
 def _check_entrance_model(config: "HFBSamplerConfig") -> str:
@@ -249,6 +273,106 @@ def _check_entrance_model(config: "HFBSamplerConfig") -> str:
         if config.entrance_penetrability is None:
             raise ValueError("entrance_sum_l needs entrance_penetrability (l, E_MeV) -> P_l.")
     return model
+
+
+def _check_theta2_distribution(config: "HFBSamplerConfig") -> str:
+    """Validate the entrance theta^2 distribution; return its normalised name."""
+    dist = str(config.entrance_theta2_distribution).strip().lower()
+    if dist not in ENTRANCE_THETA2_DISTRIBUTIONS:
+        raise ValueError(f"entrance_theta2_distribution must be one of "
+                         f"{ENTRANCE_THETA2_DISTRIBUTIONS}; got "
+                         f"{config.entrance_theta2_distribution!r}.")
+    for name in ("empirical_sigma_w", "empirical_tau"):
+        v = float(getattr(config, name))
+        if not (np.isfinite(v) and v >= 0.0):
+            raise ValueError(f"{name} must be finite and non-negative; got {v!r}.")
+    block = float(config.empirical_block_mev)
+    if not (np.isfinite(block) and block > 0.0):
+        raise ValueError(f"empirical_block_mev must be finite and positive; got {block!r}.")
+    return dist
+
+
+def empirical_warnings(config: "HFBSamplerConfig") -> List[str]:
+    """
+    Warnings for mixing the empirical theta^2 distribution with structure (a):
+    a theta^2 ceiling that clips its tail, or an explicit cluster component on
+    top of a tail that already contains the cluster states.
+    """
+    if str(config.entrance_theta2_distribution).strip().lower() != "empirical":
+        return []
+    out = []
+    cap = config.entrance_theta2_max
+    if (str(config.entrance_width_model).strip().lower() == "strength_function"
+            and cap is not None and cap < EMPIRICAL_THETA2_MAX_WARN):
+        out.append(f"entrance_theta2_max = {cap:g} with the empirical theta^2 distribution: "
+                   f"the ceiling clips its log-normal tail, so the mean theta^2 (and the rate) "
+                   f"is biased low (x0.70-0.88 for alpha systems at a 0.03 cap). Use a "
+                   f"Wigner-type limit (>= 0.5) or none.")
+    if config.cluster_density > 0.0:
+        out.append(f"cluster_density = {config.cluster_density:g} with the empirical theta^2 "
+                   f"distribution: its fitted tail already contains the cluster states, so the "
+                   f"cluster strength is partly counted twice. Use cluster_density = 0.")
+    return out
+
+
+# Salt of the empirical theta^2 RNG streams ([seed, salt, 0] for the per-level
+# factors, [seed, salt, 1, 2J, parity, block] per envelope), independent of the
+# ladder and width stream (seed), so an empirical run keeps the levels, J^pi and
+# chi-square draws of the Porter-Thomas run with the same seed.
+_EMPIRICAL_STREAM_SALT = 5923
+
+
+class _EmpiricalTheta2:
+    """
+    Mean-preserving log-normal factors of the empirical entrance theta^2.
+
+    theta^2 = mu(J, E) * M * m * y, y the chi-square draw. Fitted to 539
+    measured alpha-width levels (cluster states included): the per-level
+    distribution about the strength-function mean is PT x log-normal with
+    total sigma_ln ~ 1.0-1.15, split into a within-window part sigma_w ~ 0.8
+    and an envelope tau ~ 0.6 (A = 28-40) to 0.85 (light/mirror) whose
+    correlation length the data do not fix (2.5 MeV blocks).
+
+    `envelope(J, parity, E_mev)` returns M of the level's (J^pi, block), block
+    = floor((E - E_ref) / block_mev); each is drawn on first use from its own
+    stream keyed by (2J, parity, block), so it depends only on the seed, J^pi
+    and block, not on the ladder or the order of the levels. `window()` returns
+    the next per-level m.
+    """
+
+    def __init__(self, seed: Optional[int], sigma_w: float, tau: float,
+                 block_mev: float, E_ref_mev: float):
+        self.base = int(seed) if seed is not None else int(np.random.SeedSequence().entropy)
+        self.sigma_w = float(sigma_w)
+        self.tau = float(tau)
+        self.block_mev = float(block_mev)
+        self.E_ref_mev = float(E_ref_mev)
+        self._rng_window = np.random.default_rng([self.base, _EMPIRICAL_STREAM_SALT, 0])
+        self._envelope: Dict[Tuple[int, int, int], float] = {}
+
+    @staticmethod
+    def _lognormal(z: float, s: float) -> float:
+        return float(np.exp(-0.5 * s * s + s * z))
+
+    def block(self, E_mev: float) -> int:
+        return int(np.floor((float(E_mev) - self.E_ref_mev) / self.block_mev))
+
+    def envelope(self, J: float, parity: int, E_mev: float) -> float:
+        key = (int(round(2 * J)), 0 if int(parity) > 0 else 1, self.block(E_mev))
+        if key not in self._envelope:
+            # A negative block (only below E_ref) is folded into its own entropy word.
+            k = key[2]
+            words = [self.base, _EMPIRICAL_STREAM_SALT, 1, key[0], key[1], 2 * abs(k) + (k < 0)]
+            z = float(np.random.default_rng(words).standard_normal())
+            self._envelope[key] = self._lognormal(z, self.tau)
+        return self._envelope[key]
+
+    def window(self) -> float:
+        return self._lognormal(float(self._rng_window.standard_normal()), self.sigma_w)
+
+    @property
+    def n_envelopes(self) -> int:
+        return len(self._envelope)
 
 
 # Salt of the cluster-state RNG stream: drawn from [seed, salt], independent of
@@ -612,6 +736,10 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
             f"got {config.spacing_model!r}."
         )
     entrance_model = _check_entrance_model(config)
+    theta2_distribution = _check_theta2_distribution(config)
+    empirical_messages = empirical_warnings(config)
+    for message in empirical_messages:
+        warnings.warn(message, stacklevel=2)
     parities = _selected_parities(config.pi)
     pi_intrinsic = int(config.projectile_parity) * int(config.target_parity)
 
@@ -789,7 +917,11 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
     )
     n_exit_forbidden = 0
     strength = entrance_model == "strength_function"
-    per_level_mean = strength or config.entrance_sum_l
+    empirical = None
+    if theta2_distribution == "empirical":
+        empirical = _EmpiricalTheta2(config.seed, config.empirical_sigma_w, config.empirical_tau,
+                                     config.empirical_block_mev, config.E_min_mev)
+    per_level_mean = strength or config.entrance_sum_l or empirical is not None
     n_theta2_ceiling = 0
     n_multi_l = 0
     for Er, c in levels:
@@ -808,11 +940,19 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
             # <gamma^2>_Jpi(E_r) = s D_Jpi(E_r), D from the level's own sequence.
             rho_c = float(np.interp(Er, E_mev, rho_matrix[:, c]))
             gamma_i_mean = float(config.entrance_strength) * 1e6 / rho_c if rho_c > 0.0 else 0.0
-            if config.entrance_theta2_max is not None:
-                ceiling = float(config.entrance_theta2_max) * float(config.entrance_wigner_eV)
-                if gamma_i_mean > ceiling:
-                    gamma_i_mean = ceiling
-                    n_theta2_ceiling += 1
+        # Mean of the chi-square draw. The empirical envelope M is part of the
+        # level's local mean (gamma_i_mean, used by the unitarity cap); the
+        # per-level factor m, like the chi-square draw, is a fluctuation about it.
+        draw_mean = gamma_i_mean
+        if empirical is not None:
+            gamma_i_mean *= empirical.envelope(J_val, parity, Er)
+            draw_mean = gamma_i_mean * empirical.window()
+        if strength and config.entrance_theta2_max is not None:
+            ceiling = float(config.entrance_theta2_max) * float(config.entrance_wigner_eV)
+            if draw_mean > ceiling:
+                draw_mean = ceiling
+                n_theta2_ceiling += 1
+            gamma_i_mean = min(gamma_i_mean, ceiling)
         if config.entrance_sum_l and L1_val is not None:
             ls = _allowed_L_values(J_val, config.s1, config.s2, parity, pi_intrinsic)
             if len(ls) > 1:
@@ -820,6 +960,7 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
                 P1 = P[ls.index(L1_val)]
                 if P1 > 0.0:
                     gamma_i_mean *= sum(P) / P1
+                    draw_mean *= sum(P) / P1
                     n_multi_l += 1
         resonance = Resonance(
             E_r=float(Er * 1e6),
@@ -828,7 +969,7 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
             s2=config.s2,
             m1=config.m1,
             m2=config.m2,
-            Gamma_i=pt_width(gamma_i_mean, config.Gamma_i_dof),
+            Gamma_i=pt_width(draw_mean, config.Gamma_i_dof),
             Gamma_o=pt_width(config.Gamma_o_mean_eV, config.Gamma_o_dof),
             L1=L1_val,
             L2=L2_val,
@@ -900,6 +1041,14 @@ def synthesize_sigma_from_hfb(config: HFBSamplerConfig) -> GeneratedSpectrum:
         "n_entrance_theta2_ceiling": n_theta2_ceiling,
         "entrance_sum_l": bool(config.entrance_sum_l),
         "n_entrance_multi_l": n_multi_l,
+        "entrance_theta2_distribution": theta2_distribution,
+        "entrance_theta2_empirical": None if empirical is None else {
+            "sigma_w": empirical.sigma_w,
+            "tau": empirical.tau,
+            "block_MeV": empirical.block_mev,
+            "E_ref_MeV": empirical.E_ref_mev,
+            "warnings": empirical_messages,
+        },
         "cluster": None if cluster_info is None else {
             "density_per_MeV": config.cluster_density,
             "window_MeV": config.cluster_window_mev,

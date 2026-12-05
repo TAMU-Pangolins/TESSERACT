@@ -25,6 +25,14 @@ samples   = 1000   # HFB density sampling points (default is 5000)
 seed      = 1      # each run gets seed+run_index, so all 10 are reproducible but distinct
 mean_i = 0.018
 mean_o    = 0.0045
+# Entrance widths from a constant alpha strength function, with either
+# (a) Porter-Thomas + theta^2 ceiling 0.03 (+ optional cluster_density), or
+# (b) the empirical theta^2 distribution, a Wigner-type ceiling and no clusters
+# (docs/configuration.md, "Empirical theta^2 distribution"):
+# entrance_width_model = strength_function
+# s_alpha = 0.09
+# entrance_theta2_distribution = empirical   # empirical_sigma_w 0.8, empirical_tau 0.6
+# entrance_theta2_max = 0.5
 
 [ratesmc]
 # No ratesmc_bin set: auto-detects RatesMC on $PATH / $RATESMC_BIN (see
