@@ -61,10 +61,12 @@ class InjectionRecoveryTest(unittest.TestCase):
                 res = stats.shift_summary(fit0, fit0 * shift ** share, truth0, truth0 * shift,
                                           n_boot=100, rng=np.random.default_rng(0))
                 self.assertAlmostEqual(res['captured_share'][0], share, delta=1e-6)
+                self.assertAlmostEqual(res['captured_share_median'][0], share, delta=1e-6)
                 self.assertAlmostEqual(res['truth_shift'][0], float(np.exp(np.median(np.log(shift)))), delta=1e-9)
                 self.assertAlmostEqual(res['per_run_share_p50'][0], share, delta=1e-6)
         static = stats.shift_summary(fit0, fit0, truth0, truth0 * shift, n_boot=0)
         self.assertEqual(static['captured_share'][0], 0.0)
+        self.assertEqual(static['captured_share_median'][0], 0.0)
         # The legacy ratio definition calls the same static fit a non-zero share.
         self.assertAlmostEqual(static['legacy_ratio_share'][0], float(np.exp(np.median(-np.log(shift)))), delta=1e-9)
         self.assertGreater(static['legacy_ratio_share'][0], 0.05)
@@ -120,6 +122,94 @@ class InjectionRecoveryTest(unittest.TestCase):
         self.assertTrue(np.isnan(stats.ratio_of_medians([], b)[0]))
 
 
+def sparse_shift_scenario(rng, n, share, dominant_frac=0.3, fit_noise=0.1):
+    """
+    The review's scenario B: a fraction of runs has a large cluster-driven
+    truth shift, the rest a shift of ~2 %; the fit captures `share` of each
+    run's ln truth shift, with noise in fit2 = fit0 * shift**share.
+    """
+    dom = rng.random(n) < dominant_frac
+    ln_ts = np.where(dom, rng.lognormal(np.log(2.0), 0.7, n), rng.normal(0.02, 0.02, n))
+    ln_fs = share * ln_ts + rng.normal(0, fit_noise, n)
+    truth0, fit0 = np.exp(rng.normal(-5, 1, n)), np.exp(rng.normal(-5, 1, n))
+    return fit0, fit0 * np.exp(ln_fs), truth0, truth0 * np.exp(ln_ts)
+
+
+class ShareEstimatorTest(unittest.TestCase):
+    """The captured share when most runs have no cluster contribution, and when pooled over targets."""
+
+    def test_slope_is_unbiased_when_most_truth_shifts_are_near_zero(self):
+        rng = np.random.default_rng(20)
+        slopes, raw = [], []
+        for _ in range(300):
+            fit0, fit2, truth0, truth2 = sparse_shift_scenario(rng, 100, 0.4)
+            fs, ts = np.log(fit2 / fit0), np.log(truth2 / truth0)
+            slopes.append(float(stats.captured_share_slope(fs, ts)))
+            raw.append(np.median(fs) / np.median(ts))
+        self.assertAlmostEqual(float(np.median(slopes)), 0.4, delta=0.02)
+        self.assertLess(np.percentile(slopes, 84) - np.percentile(slopes, 16), 0.1)
+        # The unguarded ratio of medians is the estimator that fails here (median ~2).
+        self.assertGreater(float(np.median(raw)), 1.0)
+
+    def test_median_share_is_withheld_and_the_row_flagged_when_the_truth_barely_moves(self):
+        rng = np.random.default_rng(21)
+        res = stats.shift_summary(*sparse_shift_scenario(rng, 100, 0.4), n_boot=300, rng=rng)
+        self.assertTrue(np.isnan(res['captured_share_median'][0]))
+        self.assertAlmostEqual(res['captured_share'][0], 0.4, delta=0.05)
+        self.assertIn('median_share_undefined', analyse.share_flag(res))
+        # A truth that does not move at all: the truth-shift CI includes 1.
+        n = 100
+        ts = rng.normal(0.0, 0.05, n)
+        ts -= np.median(ts)
+        fit0, truth0 = np.ones(n), np.ones(n)
+        flat = stats.shift_summary(fit0, np.exp(0.4 * ts + rng.normal(0, 0.05, n)), truth0, np.exp(ts),
+                                   n_boot=300, rng=rng)
+        self.assertIn('truth_shift_ci_includes_1', analyse.share_flag(flat))
+        self.assertTrue(np.isnan(flat['captured_share_median'][0]))
+        few = stats.shift_summary(*(a[:3] for a in sparse_shift_scenario(rng, 10, 0.4, dominant_frac=1.0)),
+                                  n_boot=50, rng=rng)
+        self.assertIn('few_runs', analyse.share_flag(few))
+
+    def test_noisy_homogeneous_share_lies_within_its_interval(self):
+        rng = np.random.default_rng(22)
+        fit0, fit2, truth0, truth2 = sparse_shift_scenario(rng, 200, 0.4, dominant_frac=1.0, fit_noise=0.3)
+        res = stats.shift_summary(fit0, fit2, truth0, truth2, n_boot=1000, rng=rng)
+        for name in ('captured_share', 'captured_share_median'):
+            est, lo, hi = res[name]
+            self.assertLess(abs(est - 0.4), 3 * (hi - lo) / 2, name)
+            self.assertGreater(res[f'{name}_boot_finite'][0], 0.99)
+
+    def test_pooled_share_counts_each_target_once(self):
+        # Target A: the fit never moves (share 0), 89 runs; target B: share 0.5, 87 runs.
+        rng = np.random.default_rng(23)
+        parts = []
+        for share, n in ((0.0, 89), (0.5, 87)):
+            ln_ts = rng.lognormal(np.log(1.5), 0.5, n)
+            ln_fs = share * ln_ts + rng.normal(0, 0.02, n)
+            parts.append((np.ones(n), np.exp(ln_fs), np.ones(n), np.exp(ln_ts)))
+        arrays = [np.concatenate([p[i] for p in parts]) for i in range(4)]
+        groups = np.array(['A'] * 89 + ['B'] * 87)
+        res = stats.shift_summary(*arrays, groups=groups, n_boot=300, rng=rng)
+        self.assertAlmostEqual(res['captured_share'][0], 0.25, delta=0.02)
+        self.assertAlmostEqual(res['captured_share_median'][0], 0.25, delta=0.02)
+        lo, hi = res['captured_share'][1:]
+        self.assertLess(lo, 0.25)
+        self.assertGreater(hi, 0.25)
+
+    def test_pooled_skill_is_the_median_over_targets(self):
+        rng = np.random.default_rng(24)
+        # A: large truth spread, fit follows it (skill ~0.96), 150 runs; B: constant fit (skill 0), 50 runs.
+        ln_ta = rng.normal(0, 3.0, 150)
+        ln_tb = rng.normal(0, 0.5, 50)
+        truth = np.exp(np.concatenate([ln_ta, ln_tb]))
+        fit = np.exp(np.concatenate([ln_ta + rng.normal(0, 0.6, 150), np.zeros(50)]))
+        groups = np.array(['A'] * 150 + ['B'] * 50)
+        res = stats.fit_truth_summary(fit, truth, groups=groups, n_boot=200, rng=rng)
+        skill_a = float(stats.skill_score(np.log(fit[:150]), ln_ta))
+        self.assertAlmostEqual(res['skill'][0], (skill_a + 0.0) / 2, delta=1e-9)
+        self.assertGreater(res['skill_runweighted'][0], 0.9)     # A dominates the run-weighted form
+
+
 class FailureSelectionTest(unittest.TestCase):
     def test_failures_selected_on_the_truth_are_detected(self):
         rng = np.random.default_rng(10)
@@ -128,6 +218,17 @@ class FailureSelectionTest(unittest.TestCase):
         self.assertLess(stats.failure_vs_physics(ln_truth[order[:80]], ln_truth[order[80:]]), 1e-4)
         random_fail = rng.permutation(100)
         self.assertGreater(stats.failure_vs_physics(ln_truth[random_fail[:80]], ln_truth[random_fail[80:]]), 0.05)
+
+    def test_ks_detects_failures_in_both_tails_where_mann_whitney_does_not(self):
+        rng = np.random.default_rng(12)
+        ln_truth = rng.normal(0, 1, 400)
+        order = np.argsort(ln_truth)
+        failed = np.concatenate([order[:20], order[-20:]])
+        done = order[20:-20]
+        self.assertLess(stats.failure_vs_physics(ln_truth[done], ln_truth[failed], 'ks'), 1e-3)
+        self.assertGreater(stats.failure_vs_physics(ln_truth[done], ln_truth[failed], 'mw'), 0.05)
+        with self.assertRaises(ValueError):
+            stats.failure_vs_physics([1.0, 2.0], [3.0], 'chi2')
 
     def test_degenerate_inputs(self):
         self.assertTrue(np.isnan(stats.failure_vs_physics([1.0, 2.0], [])))
@@ -157,6 +258,38 @@ class PairingRuleTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             pairing.parse_overrides(['nogroup'])
         self.assertEqual(pairing.cluster_setting('emp_ld1_cl2'), 'cl2')
+
+
+class RealArmNamesTest(unittest.TestCase):
+    """Default pairing and comparisons for the eight arm names used on the cluster."""
+
+    ARMS = ['study_sf_ld1_cl0', 'study_sf_ld1_cl2', 'study_sf_ld2_cl0', 'study_sf_ld2_cl2',
+            'study_emp_ld1', 'study_emp_ld2', 'study_cl0', 'study_cl2']
+    OVERRIDES = {'study_cl0': 'ref', 'study_cl2': 'ref'}
+
+    class _Arms:
+        def __init__(self, arms):
+            self.arms = arms
+
+    def test_cluster_pairs_and_emp_versus_sf_comparisons(self):
+        study = self._Arms(self.ARMS)
+        self.assertEqual(analyse.cluster_pairs(study, self.OVERRIDES),
+                         [('study_sf_ld1_cl0', 'study_sf_ld1_cl2'), ('study_sf_ld2_cl0', 'study_sf_ld2_cl2'),
+                          ('study_cl0', 'study_cl2')])
+        comparisons = analyse.default_comparisons(study)
+        labels = {pair: pairing.pairing_label(*pair, self.OVERRIDES) for pair in comparisons}
+        for sf in ('study_sf_ld1_cl0', 'study_sf_ld1_cl2'):
+            self.assertEqual(labels[(sf, 'study_emp_ld1')], 'paired')
+            self.assertEqual(labels[(sf, 'study_emp_ld2')], 'unpaired')
+        self.assertEqual(labels[('study_sf_ld1_cl0', 'study_sf_ld2_cl0')], 'unpaired')
+        self.assertEqual(labels[('study_sf_ld1_cl0', 'study_cl0')], 'unpaired')
+        self.assertEqual(labels[('study_emp_ld1', 'study_emp_ld2')], 'unpaired')
+        self.assertNotIn(('study_sf_ld1_cl0', 'study_sf_ld1_cl2'), labels)   # that is the cluster effect table
+        with self.assertRaises(ValueError):
+            analyse.cluster_pairs(study, None)                                # study_cl0 has no ladder token
+
+    def test_cluster_pairing_ignores_case(self):
+        self.assertEqual(analyse.cluster_pairs(self._Arms(['LD1_CL0', 'LD1_CL2']), None), [('LD1_CL0', 'LD1_CL2')])
 
 
 RATESMC_211 = """22Mg(a,p)25Al
@@ -195,6 +328,15 @@ class ReaderTest(unittest.TestCase):
                     path.write_text('22Mg(a,p)25Al\n' + text)
                     readers.read_truth_rates(path, (1.0,))
             self.assertIsNone(readers.read_truth_rates(Path(d) / 'missing.out', (1.0,)))
+
+    def test_a_truncated_table_is_a_failed_truth(self):
+        text = (FIXTURES / 'RatesMC_2.3.0.out').read_text().splitlines(keepends=True)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'RatesMC.out'
+            path.write_text(''.join(text[:9]))      # grid stops at T9 = 0.5
+            with self.assertRaises(readers.TruncatedTableError):
+                readers.read_truth_rates(path, (0.5, 1.0))
+            self.assertEqual(readers.read_truth_rates(path, (0.3, 0.5))[1][0.5], 1.770e-09)
 
     def test_contribution_shares_and_resonance_table(self):
         top = readers.read_top_fractions(FIXTURES / 'RatesMC.cont.top', (0.5, 1.0, 2.0))
@@ -283,10 +425,12 @@ class EndToEndTest(unittest.TestCase):
                     states = [{'E_MeV': 0.6505, 'J': 2, 'l': 2, 'theta2': 0.5, 'theta2_before': 0.05}] if cl2 else []
                     runs[str(j)] = {'seed': 300000 + j + (7 if arm == 'ld2_cl0' else 0),
                                     'cluster_states': {'states': states}}
+                if arm == 'ld1_cl2':     # a RatesMC.out cut short (killed job): a failed truth
+                    _write_run(study, tag, rx, n, {0.5: 1e-5}, {}, None, [], ladder)
                 meta = study / tag / 'resonances' / rx / f'{rx}_meta.json'
                 meta.write_text(json.dumps({'resonance': {'runs': runs}}))
             csv_dir, out_dir = root / 'csv', root / 'out'
-            extract.extract({k: str(v) for k, v in arms.items()}, [('22Mg', tag, rx)], csv_dir, runs=n,
+            extract.extract({k: str(v) for k, v in arms.items()}, [('22Mg', tag, rx)], csv_dir, runs=n + 1,
                             t9s=t9s, pace=NO_PAUSE, log=lambda *a, **k: None)
             tables = analyse.analyse(csv_dir, out_dir, n_boot=100, seed=0, t9_ref=1.0, headline=[setting])
             self.assertTrue((out_dir / 'summary.md').exists())
@@ -296,8 +440,9 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(c[('22Mg', setting, 'ld1_cl0')]['flag'], 'complete')
             row = c[('22Mg', setting, 'ld1_cl2')]
             self.assertEqual((row['n_truth'], row['n_completed'], row['n_failed']), (n, n - 1, 1))
-            self.assertIn(row['flag'], ('random_failures', 'selected'))
-            self.assertEqual(row['p_dominant_cluster'], 1.0)   # every run is dominant: nothing to separate
+            self.assertIn(row['flag'], ('random_failures:missing_or_crashed', 'selected:missing_or_crashed'))
+            self.assertEqual((row['n_failed_no_npz'], row['n_failed_unreadable'], row['n_truth_truncated']), (1, 0, 1))
+            self.assertEqual(row['p_ks_dominant_cluster'], 1.0)   # every run is dominant: nothing to separate
 
             header, rows = tables['cluster_effect']
             sel = [dict(zip(header, r)) for r in rows if r[0] == '22Mg' and r[4] == 1.0 and r[5] in ('all', 'dominant')]

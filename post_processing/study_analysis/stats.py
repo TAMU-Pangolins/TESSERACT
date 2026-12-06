@@ -11,12 +11,22 @@ Definitions (n runs; optional ``groups`` = one target label per run):
   follows the run-to-run truth exactly (up to a constant bias); 0 means it
   does no better than a constant; < 0 means worse than a constant.
 * corr = Pearson correlation of ln fit with ln truth.
-  With ``groups``, both are within-group: values are centred on each group's
-  mean before pooling, so target-to-target differences do not count as skill.
-* captured share = median ln(fit2/fit0) / median ln(truth2/truth0) over
-  paired runs (arm 2 vs arm 0 on the same ladder).  A fit that does not move
-  scores 0, full capture scores 1.  The pre-2026-12 definition
+* captured share (primary) = least-squares slope of ln(fit2/fit0) on
+  ln(truth2/truth0) through the origin, over paired runs (arm 2 vs arm 0 on
+  the same ladder). A fit that does not move scores 0, full capture 1. Runs
+  whose truth does not move carry no weight, so it stays stable when most runs
+  have no cluster contribution.
+* captured_share_median = median ln(fit2/fit0) / median ln(truth2/truth0);
+  NaN unless |median ln(truth2/truth0)| >= ln 1.1 (it blows up as the median
+  truth shift approaches 0). The pre-2026-12 definition
   median[(fit2/fit0)/(truth2/truth0)] is kept only as ``legacy_ratio_share``.
+
+Pooling over targets (``groups`` = target labels): the share and the shift
+statistics are the median over targets of the per-target value, so each target
+counts once whatever its number of runs. Pooled skill and corr are likewise the
+median of the per-target values; ``skill_runweighted``/``corr_runweighted``
+keep the within-target pooled form (values centred per target, then pooled),
+in which a target weighs by its truth variance times its run count.
 
 Bootstrap CIs resample runs with replacement, within each group (stratified),
 and jointly across all arrays passed together (so paired quantities stay
@@ -25,6 +35,7 @@ paired). The interval is the 16-84 % percentile interval (68 %).
 
 from __future__ import annotations
 
+import warnings
 from typing import Callable, Dict, Optional, Sequence, Tuple
 
 import numpy as np
@@ -101,12 +112,40 @@ def log_correlation(ln_fit: np.ndarray, ln_truth: np.ndarray, groups=None) -> np
         return np.where(ok, np.sum(f * t, axis=-1) / np.where(ok, den, 1.0), np.nan)
 
 
-def captured_share(ln_fit_shift: np.ndarray, ln_truth_shift: np.ndarray, groups=None) -> np.ndarray:
-    """median ln(fit2/fit0) / median ln(truth2/truth0); NaN if the truth does not shift."""
+MIN_LN_TRUTH_SHIFT = np.log(1.1)
+
+
+def captured_share_slope(ln_fit_shift: np.ndarray, ln_truth_shift: np.ndarray, groups=None) -> np.ndarray:
+    """Slope of ln(fit2/fit0) on ln(truth2/truth0) through the origin; NaN if no truth moves."""
+    num = np.sum(ln_fit_shift * ln_truth_shift, axis=-1)
+    den = np.sum(ln_truth_shift * ln_truth_shift, axis=-1)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        return np.where(den > 0, num / np.where(den > 0, den, 1.0), np.nan)
+
+
+def captured_share_median(ln_fit_shift: np.ndarray, ln_truth_shift: np.ndarray, groups=None,
+                          min_ln_shift: float = MIN_LN_TRUTH_SHIFT) -> np.ndarray:
+    """median ln(fit2/fit0) / median ln(truth2/truth0); NaN unless |median truth shift| >= min."""
     num = np.median(ln_fit_shift, axis=-1)
     den = np.median(ln_truth_shift, axis=-1)
+    ok = np.abs(den) >= min_ln_shift
     with np.errstate(divide='ignore', invalid='ignore'):
-        return np.where(den != 0, num / np.where(den != 0, den, 1.0), np.nan)
+        return np.where(ok, num / np.where(ok, den, 1.0), np.nan)
+
+
+def per_group_median(stat: Callable) -> Callable:
+    """
+    Pooled form of a statistic: the median over groups of the per-group value,
+    so each target counts once. With one group it is the statistic itself.
+    """
+    def pooled(*arrays, groups=None):
+        if groups is None or np.unique(groups).size == 1:
+            return stat(*arrays)
+        values = np.stack([stat(*(a[..., groups == g] for a in arrays)) for g in np.unique(groups)], axis=-1)
+        with np.errstate(invalid='ignore'), warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)    # all-NaN slices -> NaN
+            return np.nanmedian(values, axis=-1)
+    return pooled
 
 
 def legacy_ratio_share(ln_fit_shift: np.ndarray, ln_truth_shift: np.ndarray, groups=None) -> np.ndarray:
@@ -133,13 +172,15 @@ def stratified_indices(groups: np.ndarray, n_boot: int, rng: np.random.Generator
     return idx
 
 
-def _interval(boot: np.ndarray) -> Tuple[float, float]:
+def _interval(boot: np.ndarray) -> Tuple[float, float, float]:
+    """(ci16, ci84, fraction of finite replicates); the interval uses the finite ones only."""
     boot = np.asarray(boot, dtype=float)
-    boot = boot[np.isfinite(boot)]
-    if boot.size == 0:
-        return np.nan, np.nan
-    lo, hi = np.percentile(boot, CI_PERCENTILES)
-    return float(lo), float(hi)
+    finite = boot[np.isfinite(boot)]
+    frac = finite.size / boot.size if boot.size else np.nan
+    if finite.size == 0:
+        return np.nan, np.nan, frac
+    lo, hi = np.percentile(finite, CI_PERCENTILES)
+    return float(lo), float(hi), frac
 
 
 def bootstrap(statistics: Dict[str, Callable], arrays: Sequence, groups=None,
@@ -152,21 +193,27 @@ def bootstrap(statistics: Dict[str, Callable], arrays: Sequence, groups=None,
     (paired); each statistic is called as ``f(*arrays, groups=groups)`` on
     (n,) arrays for the estimate and on (n_boot, n) arrays for the replicates.
     Returns {name: (estimate, ci16, ci84)}; CIs are NaN with fewer than 2 runs.
+    Also {name + '_boot_finite': (fraction of finite replicates, nan, nan)}:
+    a statistic that is undefined in some replicates (e.g. a share whose truth
+    shift crosses 0) has its CI from the finite ones only, so check this.
     """
     arrays = [np.asarray(a, dtype=float) for a in arrays]
     n = arrays[0].size
     nan3 = (np.nan, np.nan, np.nan)
     if n == 0:
-        return {name: nan3 for name in statistics}
+        return {**{name: nan3 for name in statistics}, **{f'{name}_boot_finite': nan3 for name in statistics}}
     groups = np.zeros(n, dtype=int) if groups is None else np.asarray(groups)
     out = {name: (float(f(*arrays, groups=groups)), np.nan, np.nan) for name, f in statistics.items()}
+    out.update({f'{name}_boot_finite': nan3 for name in statistics})
     if n < 2 or n_boot <= 0:
         return out
     rng = np.random.default_rng() if rng is None else rng
     idx = stratified_indices(groups, n_boot, rng)
     resampled = [a[idx] for a in arrays]
     for name, f in statistics.items():
-        out[name] = (out[name][0], *_interval(f(*resampled, groups=groups)))
+        lo, hi, frac = _interval(f(*resampled, groups=groups))
+        out[name] = (out[name][0], lo, hi)
+        out[f'{name}_boot_finite'] = (frac, np.nan, np.nan)
     return out
 
 
@@ -191,7 +238,7 @@ def ratio_of_medians(ln_a, ln_b, groups_a=None, groups_b=None, n_boot: int = DEF
     rng = np.random.default_rng() if rng is None else rng
     boot = np.exp(np.median(a[stratified_indices(ga, n_boot, rng)], axis=-1)
                   - np.median(b[stratified_indices(gb, n_boot, rng)], axis=-1))
-    return (est, *_interval(boot))
+    return (est, *_interval(boot)[:2])
 
 
 def paired_ratio(ln_a, ln_b, groups=None, n_boot: int = DEFAULT_N_BOOT,
@@ -211,15 +258,19 @@ def fit_truth_summary(fit, truth, groups=None, n_boot: int = DEFAULT_N_BOOT,
     fit/truth quantiles (p16, p50, p84), frac_within_x2, skill and corr for
     paired (fit, truth) rates, each with a stratified bootstrap CI. Runs with
     a missing or non-positive rate on either side are dropped; ``n`` is the
-    number used.
+    number used. With several groups the quantiles are over all runs, skill
+    and corr are medians of the per-group values, and skill_runweighted /
+    corr_runweighted are the within-group pooled forms.
     """
     lf, lt = log_values(fit), log_values(truth)
     keep = finite_mask(lf, lt)
     g = None if groups is None else np.asarray(groups)[keep]
     stats_ = {f'p{q:g}': (lambda f, t, groups, q=q: log_quantile_factor(f - t, q)) for q in PERCENTILES}
     stats_['frac_within_x2'] = lambda f, t, groups: frac_within_factor(f - t, 2.0)
-    stats_['skill'] = skill_score
-    stats_['corr'] = log_correlation
+    stats_['skill'] = per_group_median(skill_score)
+    stats_['corr'] = per_group_median(log_correlation)
+    stats_['skill_runweighted'] = skill_score
+    stats_['corr_runweighted'] = log_correlation
     out = bootstrap(stats_, [lf[keep], lt[keep]], groups=g, n_boot=n_boot, rng=rng)
     out['n'] = (int(keep.sum()), np.nan, np.nan)
     return out
@@ -230,10 +281,13 @@ def shift_summary(fit0, fit2, truth0, truth2, groups=None, n_boot: int = DEFAULT
                   min_truth_shift: float = 1.1) -> Dict[str, Tuple[float, float, float]]:
     """
     Paired arm-0 -> arm-2 shifts (same runs, same ladders): truth shift and
-    fit shift factors, captured share (log definition), legacy ratio share and
-    fit/truth in both arms, all with a paired stratified bootstrap CI. Also
-    the 16/50/84 % of the per-run log share over runs whose truth moved by at
-    least ``min_truth_shift`` (no CI; ``n_share_runs`` gives the count).
+    fit shift factors (medians), captured share (slope through the origin),
+    captured_share_median (guarded ratio of medians), legacy ratio share and
+    fit/truth in both arms, all with a paired stratified bootstrap CI. With
+    several groups every one of these is the median over groups of the
+    per-group value. Also the 16/50/84 % of the per-run log share over all runs
+    whose truth moved by at least ``min_truth_shift`` (no CI; ``n_share_runs``
+    gives the count).
     """
     lf0, lf2, lt0, lt2 = (log_values(x) for x in (fit0, fit2, truth0, truth2))
     keep = finite_mask(lf0, lf2, lt0, lt2)
@@ -241,11 +295,14 @@ def shift_summary(fit0, fit2, truth0, truth2, groups=None, n_boot: int = DEFAULT
     fs, ts = lf2[keep] - lf0[keep], lt2[keep] - lt0[keep]
     r0, r2 = lf0[keep] - lt0[keep], lf2[keep] - lt2[keep]
     def exp_median(i):
-        return lambda *a, groups: np.exp(np.median(a[i], axis=-1))
+        return per_group_median(lambda *a: np.exp(np.median(a[i], axis=-1)))
+    def share(f):
+        return per_group_median(lambda fs_, ts_, *_: f(fs_, ts_))
     stats_ = {'truth_shift': exp_median(1), 'fit_shift': exp_median(0),
               'fit_truth_arm0': exp_median(2), 'fit_truth_arm2': exp_median(3),
-              'captured_share': lambda fs_, ts_, *_, groups: captured_share(fs_, ts_),
-              'legacy_ratio_share': lambda fs_, ts_, *_, groups: legacy_ratio_share(fs_, ts_)}
+              'captured_share': share(captured_share_slope),
+              'captured_share_median': share(captured_share_median),
+              'legacy_ratio_share': share(legacy_ratio_share)}
     out = bootstrap(stats_, [fs, ts, r0, r2], groups=g, n_boot=n_boot, rng=rng)
     per_run = per_run_log_share(fs, ts, min_truth_shift)
     out['n'] = (int(keep.sum()), np.nan, np.nan)
@@ -256,10 +313,12 @@ def shift_summary(fit0, fit2, truth0, truth2, groups=None, n_boot: int = DEFAULT
 
 
 # ── completion / selection ─────────────────────────────────────────────────
-def failure_vs_physics(completed, failed) -> float:
+def failure_vs_physics(completed, failed, test: str = 'ks') -> float:
     """
-    Two-sided Mann-Whitney p-value comparing a truth property of runs whose
-    fit completed with runs whose fit failed. NaN if either set is empty;
+    Two-sample p-value comparing a truth property of runs whose fit completed
+    with runs whose fit failed: ``test='ks'`` (Kolmogorov-Smirnov, the
+    default; sees selection in the tails as well as a shift) or ``'mw'``
+    (two-sided Mann-Whitney; location only). NaN if either set is empty;
     1.0 if every value is identical (no information to separate them).
     A small p means the failures are selected on the physics (biasing the
     completed-run statistics), not random.
@@ -271,4 +330,8 @@ def failure_vs_physics(completed, failed) -> float:
         return np.nan
     if np.ptp(np.concatenate([a, b])) == 0:
         return 1.0
-    return float(sps.mannwhitneyu(a, b, alternative='two-sided').pvalue)
+    if test == 'ks':
+        return float(sps.ks_2samp(a, b).pvalue)
+    if test == 'mw':
+        return float(sps.mannwhitneyu(a, b, alternative='two-sided').pvalue)
+    raise ValueError(f"Unknown test {test!r}; use 'ks' or 'mw'.")

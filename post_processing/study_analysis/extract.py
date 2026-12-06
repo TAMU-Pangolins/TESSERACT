@@ -13,7 +13,8 @@ Layout read (one study directory per arm):
 
 Outputs in --out: truth.csv, states.csv, fits.csv.
   truth.csv  arm,target,run,seed,layout,truth_<T9>...,top_<T9>...
-             (top = largest single-component share of the truth rate)
+             (top = largest single-component share of the truth rate;
+             layout 'truncated' = a RatesMC.out cut short, a failed truth)
   states.csv boosted alpha-cluster states (theta2 > theta2_before) and their
              rate share f_<T9>, matched to the .in row by E (2 eV) and J
   fits.csv   arm,target,setting,run,status,e_lo,chi2,fit_<T9>...
@@ -32,7 +33,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import json
 import os
 import time
 from pathlib import Path
@@ -118,12 +118,14 @@ def extract(arms, targets, out_dir, runs=100, t9s=DEFAULT_T9, settings=None, pac
                 meta = {}
                 if meta_path.exists():
                     pace()
-                    with open(meta_path) as fh:
-                        meta = json.load(fh).get('resonance', {}).get('runs', {})
+                    meta = readers.load_json(meta_path).get('resonance', {}).get('runs', {})
                 n_truth = 0
                 for j in range(runs):
                     run_dir = res_dir / f'RUN_{j}'
-                    truth = readers.read_truth_rates(run_dir / 'RatesMC.out', t9s)
+                    try:
+                        truth = readers.read_truth_rates(run_dir / 'RatesMC.out', t9s)
+                    except readers.TruncatedTableError:
+                        truth = ('truncated', {t: np.nan for t in t9s})    # a failed truth, not a NaN rate
                     if truth is None:
                         continue
                     pace()

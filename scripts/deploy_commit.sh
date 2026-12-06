@@ -3,12 +3,15 @@
 #
 # The cluster code_* directories are plain copies without .git; tesseract.py
 # then reads the commit hash from DEST/COMMIT into every run's metadata
-# (common/provenance.py). Only committed content is deployed (git archive),
-# so the copy is exactly the named commit.
+# (common/provenance.py), and checks the copy against DEST/MANIFEST (the
+# blob hash of every file, from git ls-tree), so a copy patched in place
+# later is recorded as dirty. Only committed content is deployed (git
+# archive), so the copy is exactly the named commit.
 #
 # usage: scripts/deploy_commit.sh DEST [COMMIT-ISH]     (default COMMIT-ISH: HEAD)
 #   DEST must not exist or be an empty directory. To deploy to the cluster,
-#   deploy locally and copy DEST across (rsync -a DEST/ host:/path/code_x/).
+#   deploy locally and copy DEST to a fresh directory there, or use
+#   rsync -a --delete DEST/ host:/path/code_x/ so no stale files survive.
 set -euo pipefail
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
@@ -32,6 +35,7 @@ fi
 
 mkdir -p "$dest"
 git -C "$repo" archive --format=tar "$hash" | tar -x -C "$dest"
+git -C "$repo" ls-tree -r -z "$hash" > "$dest/MANIFEST"   # NUL-separated "<mode> blob <sha1>\t<path>"
 {
     echo "$hash"
     echo "deployed_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"

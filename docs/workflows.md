@@ -85,7 +85,7 @@ python -m post_processing.study_analysis.extract --out ANALYSIS \
 # 2. tables with bootstrap CIs -> completion, fit_truth, truth_spread, cluster_effect,
 #    arm_comparisons (.csv) and summary.md
 python -m post_processing.study_analysis.analyse --in ANALYSIS --out ANALYSIS/tables \
-    --pool 18Ne 22Mg 26Si 30S 34Ar --headline dE0.2_Emin0_Emaxnone
+    --pool 18Ne 22Mg 26Si 30S 34Ar --headline dE0.2_Emin0_Emaxnone_sig1e-2
 # 3. check that arms assumed to share ladders really do (exit status 1 on any mismatch)
 python -m post_processing.study_analysis.check_pairing STUDY/study_sf_ld1_cl0 STUDY/study_sf_ld1_cl2
 ```
@@ -100,11 +100,20 @@ each target, jointly across paired arms).
 | fit/truth | exp of the 16/50/84 % percentiles of ln(fit/truth) over runs |
 | skill | $1 - \mathrm{Var}[\ln(\mathrm{fit}/\mathrm{truth})] / \mathrm{Var}[\ln \mathrm{truth}]$; 1 = follows the run-to-run truth (up to a constant bias), 0 = no better than a constant, < 0 = worse |
 | corr | correlation of ln fit with ln truth (NaN when the fit is the same in every run) |
-| captured share | $\mathrm{median}\,\ln(\mathrm{fit}_2/\mathrm{fit}_0) / \mathrm{median}\,\ln(\mathrm{truth}_2/\mathrm{truth}_0)$ over paired runs; 0 = the fit does not move, 1 = full capture. `legacy_ratio_share` = median of $(\mathrm{fit}_2/\mathrm{fit}_0)/(\mathrm{truth}_2/\mathrm{truth}_0)$, the old definition, which scores a static fit as 1/truth shift |
-| completion flag | `complete` (≥ 95 % of truth runs have a fit), else `selected` if failed and completed runs differ in ln truth, top-component share or the dominant-cluster flag (two-sided Mann–Whitney p < 0.05), `random_failures` if not, `untested` if nothing could be compared, `no_fits` if no run has a fit |
+| captured share | slope of $\ln(\mathrm{fit}_2/\mathrm{fit}_0)$ on $\ln(\mathrm{truth}_2/\mathrm{truth}_0)$ through the origin, over paired runs; 0 = the fit does not move, 1 = full capture. Runs whose truth does not move carry no weight, so it is stable in the `all` group, where most runs have no cluster contribution |
+| `captured_share_median` | $\mathrm{median}\,\ln(\mathrm{fit}_2/\mathrm{fit}_0) / \mathrm{median}\,\ln(\mathrm{truth}_2/\mathrm{truth}_0)$; NaN unless the median truth shift is at least ×1.1 either way (it blows up as that median nears 1). Quote it for dominant-cluster runs only |
+| `legacy_ratio_share` | median of $(\mathrm{fit}_2/\mathrm{fit}_0)/(\mathrm{truth}_2/\mathrm{truth}_0)$, the old definition, which scores a static fit as 1/truth shift |
+| `share_flag` | `truth_shift_ci_includes_1`, `few_runs` (< 5 paired runs) or `median_share_undefined`: do not quote the share of a flagged row. `*_boot_finite` columns give the fraction of bootstrap replicates in which a statistic was defined |
+| completion flag | `complete` (≥ 95 % of truth runs have a fit), else `selected` if failed and completed runs differ in ln truth, top-component share or the dominant-cluster flag (two-sample KS, p < 0.05 divided by the number of properties tested; Mann–Whitney p is kept as a secondary column), `random_failures` if not, `untested` if nothing could be compared, `no_fits` if no run has a fit. `:missing_or_crashed` is appended when some failed runs have no npz: a run not yet done and a crash without output cannot be told apart from the files (an unreadable npz is counted separately). A truncated RatesMC.out is a failed truth (`n_truth_truncated`), not a run |
 
-In pooled rows skill and corr are computed within target (values centred per target), so
-target-to-target differences do not count as skill.
+In pooled rows every share, shift, skill and corr is the median over targets of the per-target
+value, so each target counts once whatever its number of runs (a target with many runs, such as
+14O, cannot set the pooled share). `skill_runweighted`/`corr_runweighted` keep the within-target
+pooled form (values centred per target, then pooled), in which a target weighs by its truth
+variance times its run count. Pooled fit/truth quantiles are over all runs.
+
+Default comparisons are every pair of arms with the same cl token, plus every arm without one
+(e.g. `study_emp_ld1`) against all others, so emp is compared with sf cl0 and cl2 on its ladder.
 
 **Pairing rule.** Arms are *paired* only if they share ladders, i.e. use the same level
 density (the `ld1`/`ld2`/`hfb`/`ref` token in the arm name) with the same seeds: cl0 vs cl2,

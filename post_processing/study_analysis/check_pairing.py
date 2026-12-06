@@ -22,7 +22,6 @@ Usage (from the repository root):
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -57,8 +56,7 @@ def _seeds(reaction_dir: Path):
     meta = reaction_dir / f'{reaction_dir.name}_meta.json'
     if not meta.exists():
         return {}
-    with open(meta) as fh:
-        runs = json.load(fh).get('resonance', {}).get('runs', {})
+    runs = readers.load_json(meta).get('resonance', {}).get('runs', {})
     return {k: v.get('seed') for k, v in runs.items()}
 
 

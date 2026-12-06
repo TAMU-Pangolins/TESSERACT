@@ -8,8 +8,10 @@ it does not recognise, instead of reading whatever sits in a column position
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+import time
 import zipfile
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
@@ -33,6 +35,26 @@ T9_TOLERANCE = 1e-6
 
 class UnknownLayoutError(ValueError):
     """A file whose header does not match any layout this analysis knows."""
+
+
+class TruncatedTableError(ValueError):
+    """A RatesMC.out whose temperature grid stops below the requested T9 (e.g. a killed job)."""
+
+
+def load_json(path, tries: int = 3, pause: float = 1.0):
+    """
+    json.load with a short retry on a decode error: <reaction>_meta.json is
+    rewritten while studies run, and code older than the atomic replace in
+    tesseract.py truncates it before writing. Raises after the last try.
+    """
+    for attempt in range(tries):
+        try:
+            with open(path, encoding='utf-8') as fh:
+                return json.load(fh)
+        except json.JSONDecodeError:
+            if attempt == tries - 1:
+                raise
+            time.sleep(pause)
 
 
 def _at_temperatures(T: np.ndarray, values: np.ndarray, t9s: Iterable[float]) -> Dict[float, float]:
@@ -61,12 +83,16 @@ def read_truth_rates(path, t9s: Iterable[float]) -> Optional[Tuple[str, Dict[flo
     Median rate at each T9 from a RatesMC.out, located by header.
 
     Returns (layout name, {T9: rate}) or None if the file does not exist.
-    Raises UnknownLayoutError on an unrecognised header and ValueError on a
+    Raises UnknownLayoutError on an unrecognised header, TruncatedTableError
+    if the grid stops below the largest requested T9, and ValueError on a
     file without a header or rate rows.
     """
     if not os.path.exists(path):
         return None
+    t9s = tuple(t9s)
     layout, table = ratesmc_layout(path)
+    if t9s and max(t9s) > table['T9'].max() + T9_TOLERANCE:
+        raise TruncatedTableError(f"{path}: truncated, T9 grid ends at {table['T9'].max():g}.")
     return layout, _at_temperatures(table['T9'], table['median'], t9s)
 
 

@@ -191,7 +191,7 @@ def _load_consolidated_meta(path: Path, reaction: str) -> dict:
 
 
 def _update_consolidated_meta(reaction: str, output_dir: str, update) -> None:
-    """Apply update(meta) to <reaction>_meta.json under its flock."""
+    """Apply update(meta) to <reaction>_meta.json under its flock (atomic replace)."""
     consolidated_path = _consolidated_meta_path(reaction, output_dir)
     consolidated_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = consolidated_path.with_suffix(".json.lock")
@@ -200,8 +200,14 @@ def _update_consolidated_meta(reaction: str, output_dir: str, update) -> None:
         try:
             meta = _load_consolidated_meta(consolidated_path, reaction)
             update(meta)
-            with open(consolidated_path, "w", encoding="utf-8") as fh:
+            # Write a temporary file and rename it over the old one, so a
+            # reader that does not take the lock never sees a half-written file.
+            tmp = consolidated_path.with_name(f".{consolidated_path.name}.{os.getpid()}.tmp")
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(meta, fh, indent=2, sort_keys=True, default=str)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, consolidated_path)
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
 

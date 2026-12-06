@@ -23,7 +23,7 @@ Resonance, integration, and TALYS steps reuse existing outputs, run by run. Rate
 | `E_min_mev`, `E_max_mev` | `0.1`, `10.0` | Centre-of-mass energy range (MeV) for resonance sampling and step 2. |
 | `python_exec` | current interpreter | Python used for the sub-steps (useful under condor). |
 | `projectile_Z`, `projectile_A`, `target_Z`, `target_A`, `ejectile_Z`, `ejectile_A`, `residual_Z`, `residual_A` | required by `[talys]` | Nuclear identity written to `talys.inp`, and the masses for the CM/lab conversion. |
-| `require_clean_code` | `false` | Refuse to run unless the code's commit is known and has no uncommitted tracked changes (use for production studies). |
+| `require_clean_code` | `false` | Refuse to run unless the code's commit is known and its tracked files are unchanged: a git checkout with no uncommitted tracked changes, or a deployed copy that matches its `MANIFEST` (use for production studies). Untracked files are not checked. |
 
 Every invocation records its code provenance in `<output_dir>/<reaction>/<reaction>_meta.json`
 under `provenance`: per run and step, the commit, a `dirty` flag, where the commit came from
@@ -32,7 +32,12 @@ time and the sha256 of the resolved configuration; each resolved configuration (
 input file, its path and the Python executable) is stored once under `provenance.configs`.
 Git-less copies (the cluster `code_*` directories) take the commit from a `COMMIT` file next
 to `tesseract.py`; create such a copy with `scripts/deploy_commit.sh DEST [COMMIT-ISH]`
-(`git archive` of that commit plus `COMMIT`; uncommitted changes are not deployed).
+(`git archive` of that commit plus `COMMIT` and a `MANIFEST` of blob hashes; uncommitted
+changes are not deployed). The copy is checked against `MANIFEST` at every run, so a file
+patched in place afterwards makes it `dirty`; a copy with a `COMMIT` file but no `MANIFEST`
+records `dirty = null`. Git is trusted only when `tesseract.py` is tracked in the work tree
+it sits at the top of. Copy a deployment to a fresh directory, or with
+`rsync -a --delete DEST/ host:/path/code_x/`, so no stale files survive.
 
 ## [resonance]
 

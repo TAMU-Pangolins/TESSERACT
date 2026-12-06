@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -53,6 +54,35 @@ class CommitLookupTest(unittest.TestCase):
         self.assertEqual((dest / 'COMMIT').read_text().splitlines()[0], self.head)
         self.assertEqual(provenance.code_commit(dest),
                          {'commit': self.head, 'dirty': False, 'commit_source': 'COMMIT file'})
+
+    def test_manifest_catches_a_copy_patched_or_pruned_in_place(self):
+        (self.repo / 'scripts' / 'link.py').symlink_to('../tesseract.py')
+        self._git('add', '.')
+        self._git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '-m', 'link')
+        dest = self.root / 'code_z'
+        self.assertEqual(self._deploy(dest).returncode, 0)
+        self.assertIs(provenance.manifest_dirty(dest), False)
+        (dest / 'extra_untracked.py').write_text('x = 1\n')          # unlisted files are not checked
+        self.assertIs(provenance.manifest_dirty(dest), False)
+        (dest / 'tesseract.py').write_text('# patched on the cluster\n')
+        self.assertEqual(provenance.code_commit(dest)['dirty'], True)
+        (dest / 'tesseract.py').write_text('# driver\n')
+        self.assertIs(provenance.manifest_dirty(dest), False)
+        (dest / 'tesseract.py').unlink()
+        self.assertIs(provenance.manifest_dirty(dest), True)
+        (dest / 'MANIFEST').unlink()
+        self.assertEqual(provenance.code_commit(dest)['dirty'], None)   # COMMIT alone cannot be checked
+
+    def test_a_copy_at_the_top_of_an_unrelated_repository_is_not_trusted_to_git(self):
+        other = self.root / 'other'
+        other.mkdir()
+        subprocess.check_call(['git', '-C', str(other), 'init', '-q'])
+        (other / 'README').write_text('unrelated\n')
+        subprocess.check_call(['git', '-C', str(other), 'add', 'README'])
+        subprocess.check_call(['git', '-C', str(other), '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
+                               'commit', '-q', '-m', 'unrelated'])
+        shutil.copy(self.repo / 'tesseract.py', other / 'tesseract.py')      # untracked there
+        self.assertEqual(provenance.code_commit(other)['commit_source'], 'unknown')
 
     def test_a_copy_inside_another_repository_does_not_report_that_repository(self):
         dest = self.repo / 'deployments' / 'code_y'
@@ -122,9 +152,41 @@ class PipelineMetadataTest(unittest.TestCase):
             with patch.object(tesseract, '_SCRIPT_DIR', Path(bare)), self.assertRaises(SystemExit):
                 tesseract._code_provenance(raw, 'tesseract.in', 'python')
             (Path(bare) / 'COMMIT').write_text('abc123\n')
+            with patch.object(tesseract, '_SCRIPT_DIR', Path(bare)), self.assertRaises(SystemExit):
+                tesseract._code_provenance(raw, 'tesseract.in', 'python')     # no MANIFEST: unverifiable
+            driver = Path(bare) / 'tesseract.py'
+            driver.write_text('# driver\n')
+            sha = provenance._blob_sha1(driver, '100644')
+            (Path(bare) / 'MANIFEST').write_bytes(f'100644 blob {sha}\ttesseract.py\0'.encode())
             with patch.object(tesseract, '_SCRIPT_DIR', Path(bare)):
                 record, _ = tesseract._code_provenance(raw, 'tesseract.in', 'python')
-        self.assertEqual((record['commit'], record['dirty']), ('abc123', False))
+            self.assertEqual((record['commit'], record['dirty']), ('abc123', False))
+            driver.write_text('# patched\n')
+            with patch.object(tesseract, '_SCRIPT_DIR', Path(bare)), self.assertRaises(SystemExit):
+                tesseract._code_provenance(raw, 'tesseract.in', 'python')
+
+    def test_metadata_is_replaced_atomically_for_lock_free_readers(self):
+        import tesseract
+
+        stop, errors = threading.Event(), []
+        path = self.out / 'R' / 'R_meta.json'
+        tesseract._merge_stage_data('R', str(self.out), 'resonance', 0, {}, {'seed': 0})
+
+        def write():
+            for j in range(150):
+                tesseract._merge_stage_data('R', str(self.out), 'resonance', j, {'pad': 'x' * 2000}, {'seed': j})
+            stop.set()
+        writer = threading.Thread(target=write)
+        writer.start()
+        while not stop.is_set():
+            try:
+                json.loads(path.read_text())
+            except json.JSONDecodeError as exc:
+                errors.append(exc)
+        writer.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(json.loads(path.read_text())['resonance']['runs']), 150)
+        self.assertEqual([p.name for p in path.parent.iterdir() if p.name.endswith('.tmp')], [])
 
 
 if __name__ == '__main__':
