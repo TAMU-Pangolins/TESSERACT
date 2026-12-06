@@ -1367,7 +1367,7 @@ requires-dist = [
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
     { name = "mkdocstrings", extras = ["python"], marker = "extra == 'docs'", specifier = ">=0.25" },
     { name = "mpmath", specifier = ">=1.2.0" },
-    { name = "numpy", specifier = ">=1.21" },
+    { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", specifier = ">=2.3.3" },
     { name = "scipy", specifier = ">=1.10" },
 ]
