@@ -17,9 +17,11 @@ Outputs in --out: truth.csv, states.csv, fits.csv.
              layout 'truncated' = a RatesMC.out cut short, a failed truth)
   states.csv boosted alpha-cluster states (theta2 > theta2_before) and their
              rate share f_<T9>, matched to the .in row by E (2 eV) and J
-  fits.csv   arm,target,setting,run,status,e_lo,chi2,fit_<T9>...
+  fits.csv   arm,target,setting,run,status,e_lo,chi2,fit_<T9>...,sigma_floor,objective,n_at_bound
              status 'ok' or why the npz gave no rate; a run with a truth row
-             but no fits.csv row has no npz at all.
+             but no fits.csv row has no npz at all. sigma_floor (mb),
+             objective and n_at_bound (parameters at a bound) come from the
+             npz; NaN / 'log' for files written before they were saved.
 
 An unknown RatesMC.out header aborts the pass (it would otherwise be read
 silently wrong). Pauses 1 s every 500 files to stay gentle on shared disks.
@@ -110,7 +112,8 @@ def extract(arms, targets, out_dir, runs=100, t9s=DEFAULT_T9, settings=None, pac
                     + [f'top_{c}' for c in tcols])
         ws.writerow(['arm', 'target', 'run', 'E_MeV', 'J', 'l', 'theta2', 'theta2_before', 'match']
                     + [f'f_{c}' for c in tcols])
-        wf.writerow(['arm', 'target', 'setting', 'run', 'status', 'e_lo', 'chi2'] + [f'fit_{c}' for c in tcols])
+        wf.writerow(['arm', 'target', 'setting', 'run', 'status', 'e_lo', 'chi2'] + [f'fit_{c}' for c in tcols]
+                    + ['sigma_floor', 'objective', 'n_at_bound'])
         for short, tag, reaction in targets:
             for arm, study in arms.items():
                 res_dir = Path(study) / tag / 'resonances' / reaction
@@ -163,7 +166,8 @@ def extract(arms, targets, out_dir, runs=100, t9s=DEFAULT_T9, settings=None, pac
                         pace()
                         fit = readers.read_fit(npz[0], t9s)
                         wf.writerow([arm, short, setting, j, fit['status'], _fmt(fit['e_lo']), _fmt(fit['chi2'])]
-                                    + [_fmt(fit['fit'][t]) for t in t9s])
+                                    + [_fmt(fit['fit'][t]) for t in t9s]
+                                    + [_fmt(fit['sigma_floor']), fit['objective'], _fmt(fit['n_at_bound'])])
                         n_fit += fit['status'] == 'ok'
                 for fh in (ft, fs, ff):
                     fh.flush()

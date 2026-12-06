@@ -3,7 +3,9 @@
 TALYS parameter optimiser — driven by tesseract.in.
 
 Optimises any set of TALYS parameters listed in the \\opt block of
-tesseract.in by minimising a log-space fit objective for the configured reaction.
+tesseract.in by minimising a fit objective for the configured reaction: chi2 in
+ln(sigma) (fit_objective = log, the default) or a quasi-likelihood chi2 with a
+fixed per-bin scale (fit_objective = quasi_likelihood), plus a Gaussian prior.
 Three optimisers are available via method = ... in [talys]:
 
     Powell         scipy.optimize.minimize, derivative-free (default)
@@ -50,7 +52,7 @@ _SCRIPT_KEYS = frozenset({
     'debug_every', 'exp_file', 'output_file', 'rates_mc_file',
     'rate_xmin', 'rate_xmax', 'plot_log_y_xs', 'plot_log_y_rate',
     'talys_output_dir', 'exp_energy_frame', 'talys_xs_file', 'talys_points_per_bin', 'exp_bin_width',
-    'talys_grid_step',
+    'talys_grid_step', 'fit_objective', 'fit_constraints',
     # least_squares-only settings
     'gtol', 'lsq_diff_step', 'lsq_workers',
 })
@@ -67,12 +69,20 @@ BIG   = 1e99
 # ─────────────────────────────────────────────────────────────────────────────
 @dataclass
 class OptParam:
-    """One parameter to optimise, parsed from the \\opt block."""
+    """
+    One parameter to optimise, parsed from the \\opt block.
+
+    lo/hi are the bounds the optimiser uses: the line's lo hi, narrowed by a
+    box= / box_abs= option or a fit_constraints preset. prior_rel/prior_abs
+    are this parameter's own prior width (None: use prior_rel_std).
+    """
     name:   str    # human-readable key, e.g. "rvadjust_a" or "T_13_25"
     prefix: str    # TALYS line prefix (everything before the value), e.g. "rvadjust a"
     x0:     float  # initial value
     lo:     float  # lower bound
     hi:     float  # upper bound
+    prior_rel: Optional[float] = None  # width relative to max(|x0|, prior_abs_floor); 0 = no prior
+    prior_abs: Optional[float] = None  # absolute width (parameter units); 0 = no prior
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -165,13 +175,53 @@ def _particle_symbol(Z: int, A: int) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 # Config loading
 # ─────────────────────────────────────────────────────────────────────────────
+_OPT_OPTIONS = ('prior', 'prior_abs', 'box', 'box_abs')
+
+
+def _narrow_bounds(x0: float, lo: float, hi: float, box_rel: Optional[float] = None,
+                   box_abs: Optional[float] = None) -> Tuple[float, float]:
+    """
+    [lo, hi] intersected with x0 -/+ a half-width: box_rel * |x0| or box_abs.
+    The line's lo hi stay hard limits; the box can only narrow them.
+    """
+    if box_rel is not None and box_abs is not None:
+        raise ValueError("give box= or box_abs=, not both")
+    half = box_abs if box_abs is not None else (box_rel * abs(x0) if box_rel is not None else None)
+    if half is None:
+        return lo, hi
+    if half < 0:
+        raise ValueError(f"box half-width must be >= 0, got {half}")
+    return max(lo, x0 - half), min(hi, x0 + half)
+
+
 def _parse_opt_line(line: str) -> OptParam:
     """
     Parse one non-comment \\opt line.
-    Format:  keyword [qualifiers...]  x0  lo  hi
-    The last three tokens are always the numeric x0, lo, hi.
+    Format:  keyword [qualifiers...]  x0  lo  hi  [option=value ...]
+    The last three tokens before any option are the numeric x0, lo, hi.
+
+    Options (all optional; each overrides prior_rel_std / fit_constraints
+    for this parameter only):
+        prior=<r>      prior width r * max(|x0|, prior_abs_floor); 0 or none = no prior
+        prior_abs=<w>  prior width w in the parameter's own units (e.g. MeV for E0)
+        box=<r>        narrow [lo, hi] to x0 -/+ r*|x0|
+        box_abs=<w>    narrow [lo, hi] to x0 -/+ w
     """
     tokens = line.split()
+    options = {}
+    while tokens and '=' in tokens[-1]:
+        key, _, value = tokens.pop().partition('=')
+        key = key.strip().lower()
+        if key not in _OPT_OPTIONS:
+            raise ValueError(f"Unknown \\opt option {key!r} in {line!r}; known: {', '.join(_OPT_OPTIONS)}")
+        if key in options:
+            raise ValueError(f"\\opt option {key!r} given twice in {line!r}")
+        try:
+            options[key] = 0.0 if value.strip().lower() == 'none' else float(value)
+        except ValueError as exc:
+            raise ValueError(f"\\opt option {key}= needs a number, got {value!r} in {line!r}") from exc
+    if any('=' in t for t in tokens):
+        raise ValueError(f"\\opt options (key=value) must come after x0 lo hi: {line!r}")
     if len(tokens) < 4:
         raise ValueError(
             f"\\opt line needs ≥4 tokens (keyword... x0 lo hi), got: {line!r}"
@@ -184,6 +234,14 @@ def _parse_opt_line(line: str) -> OptParam:
         raise ValueError(
             f"Last 3 tokens of \\opt line must be numeric (x0 lo hi): {line!r}"
         ) from exc
+    if 'prior' in options and 'prior_abs' in options:
+        raise ValueError(f"give prior= or prior_abs=, not both: {line!r}")
+    if any(options.get(k, 0.0) < 0 for k in _OPT_OPTIONS):
+        raise ValueError(f"\\opt option values must be >= 0: {line!r}")
+    try:
+        lo, hi = _narrow_bounds(x0, lo, hi, options.get('box'), options.get('box_abs'))
+    except ValueError as exc:
+        raise ValueError(f"{exc}: {line!r}") from exc
     prefix_toks = tokens[:-3]
     return OptParam(
         name   = "_".join(prefix_toks),
@@ -191,7 +249,88 @@ def _parse_opt_line(line: str) -> OptParam:
         x0     = x0,
         lo     = lo,
         hi     = hi,
+        prior_rel = options.get('prior'),
+        prior_abs = options.get('prior_abs'),
     )
+
+
+# fit_constraints = evaluator: bounds and priors an evaluator would accept,
+# keyed by the TALYS keyword (first token of the \opt line, lower case).
+# OMP geometry within +-15 % with a 10 % prior; level-density a and T
+# within +-20 % of x0 (the TALYS/RIPL defaults) with the 1-sigma prior at
+# half the box; E0 within +-1 MeV with a 0.5 MeV prior (absolute: E0 is often
+# near zero, where a relative width would freeze it).
+_OMP_GEOMETRY = tuple(f'{p}{w}adjust' for w in ('v', 'w', 'vd', 'wd', 'vso', 'wso') for p in ('r', 'a')) + ('rcadjust',)
+FIT_CONSTRAINT_PRESETS = {
+    'evaluator': {
+        **{k: {'box': 0.15, 'prior': 0.10} for k in _OMP_GEOMETRY},
+        'a':  {'box': 0.20, 'prior': 0.10},
+        't':  {'box': 0.20, 'prior': 0.10},
+        'e0': {'box_abs': 1.0, 'prior_abs': 0.5},
+    },
+}
+
+
+def apply_fit_constraints(opt_params: List[OptParam], preset: Optional[str],
+                          explicit: Optional[List[set]] = None) -> List[OptParam]:
+    """
+    Narrow the bounds and set the prior of each parameter from a preset.
+
+    A parameter whose keyword the preset does not list is left as it is.
+    explicit[i] names the options line i set itself (prior/prior_abs,
+    box/box_abs); those win over the preset.
+    """
+    name = (preset or 'none').strip().lower()
+    if name in ('', 'none'):
+        return list(opt_params)
+    if name not in FIT_CONSTRAINT_PRESETS:
+        raise ValueError(f"fit_constraints must be one of none, {', '.join(FIT_CONSTRAINT_PRESETS)}; got {preset!r}")
+    rules = FIT_CONSTRAINT_PRESETS[name]
+    out = []
+    for i, op in enumerate(opt_params):
+        rule = rules.get(op.prefix.split()[0].lower())
+        given = explicit[i] if explicit is not None else set()
+        if rule is None:
+            print(f"[fit_constraints] {op.name}: not in the {name} preset; keeping its line's bounds and prior.",
+                  flush=True)
+            out.append(op)
+            continue
+        lo, hi = op.lo, op.hi
+        if not given & {'box', 'box_abs'}:
+            lo, hi = _narrow_bounds(op.x0, lo, hi, rule.get('box'), rule.get('box_abs'))
+        prior_rel, prior_abs = op.prior_rel, op.prior_abs
+        if not given & {'prior', 'prior_abs'}:
+            prior_rel, prior_abs = rule.get('prior'), rule.get('prior_abs')
+        out.append(OptParam(op.name, op.prefix, op.x0, lo, hi, prior_rel, prior_abs))
+    return out
+
+
+def _explicit_options(line: str) -> set:
+    """Names of the key=value options written on one \\opt line."""
+    return {t.partition('=')[0].strip().lower() for t in line.split() if '=' in t}
+
+
+def prior_widths(opt_params, prior_rel_std: float, prior_abs_floor: float) -> np.ndarray:
+    """
+    Prior width of each parameter; inf = no prior on it.
+
+    prior_abs (absolute) or prior_rel * max(|x0|, prior_abs_floor) from the
+    parameter's own options, else prior_rel_std * max(|x0|, prior_abs_floor);
+    a width of 0 means no prior.
+    """
+    widths = []
+    for op in opt_params:
+        prior_abs = getattr(op, 'prior_abs', None)
+        prior_rel = getattr(op, 'prior_rel', None)
+        scale = max(abs(op.x0), prior_abs_floor)
+        if prior_abs is not None:
+            w = prior_abs
+        elif prior_rel is not None:
+            w = prior_rel * scale
+        else:
+            w = prior_rel_std * scale
+        widths.append(w if w > 0 else np.inf)
+    return np.array(widths, dtype=float)
 
 
 def load_config(tesseract_path: str) -> dict:
@@ -217,10 +356,12 @@ def load_config(tesseract_path: str) -> dict:
         else:
             talys_fixed[k] = v
 
-    opt_params: List[OptParam] = [
-        _parse_opt_line(line)
-        for line in talys_sec.get('_opt_lines', [])
-    ]
+    opt_lines = talys_sec.get('_opt_lines', [])
+    opt_params: List[OptParam] = apply_fit_constraints(
+        [_parse_opt_line(line) for line in opt_lines],
+        script_cfg.get('fit_constraints'),
+        [_explicit_options(line) for line in opt_lines],
+    )
 
     proj     = _particle_symbol(int(basics['projectile_Z']), int(basics['projectile_A']))
     tar      = _Z_TO_SYMBOL.get(int(basics['target_Z']),   '?')
@@ -564,6 +705,22 @@ def interp_cross_section(E_grid: np.ndarray, y_grid: np.ndarray, E: np.ndarray) 
     return np.where(positive, np.exp(l0 + t * (l1 - l0)), np.maximum(y0 + t * (y1 - y0), 0.0))
 
 
+# Gauss-Legendre nodes per bin when talys_points_per_bin is unset. With
+# talys_grid_step TALYS runs once on the fixed grid and is only interpolated
+# to the nodes, so 20 nodes cost no extra TALYS energies and average a 2 MeV
+# sub-barrier bin to < 0.1 % (3 nodes: low by x0.4-0.9 for a first bin of
+# 0.1-2.1 MeV). Without a grid every node is a TALYS energy, so the old 3
+# stays there: 20 would multiply the TALYS energies by 7 and can exceed the
+# number of incident energies TALYS accepts.
+POINTS_PER_BIN_GRID = 20
+POINTS_PER_BIN_NO_GRID = 3
+
+
+def default_points_per_bin(grid_step: Optional[float]) -> int:
+    """talys_points_per_bin default: 20 on a fixed TALYS grid, 3 without one."""
+    return POINTS_PER_BIN_GRID if grid_step else POINTS_PER_BIN_NO_GRID
+
+
 def configure_talys_energies(cfg: dict, x_centres: np.ndarray, width: float,
                              n_per_bin: int, grid_step: Optional[float] = None) -> str:
     """
@@ -684,9 +841,16 @@ def checkpoint_clear(path: str, key: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                    y_err: np.ndarray, mask: np.ndarray,
-                   checkpoint_path: str = None, checkpoint_key: str = None):
+                   checkpoint_path: str = None, checkpoint_key: str = None,
+                   scale: Optional[np.ndarray] = None):
     """
     Build the objective for the optimiser.
+
+    fit_objective in [talys] selects the data term: 'log' (default) compares
+    ln(y) with ln(TALYS bin average); 'quasi_likelihood' compares y with the
+    bin average linearly, each bin divided by rel_err * s with s fixed (the
+    TALYS bin average at x0, or ``scale`` when given; see
+    quasi_likelihood_scale).
 
     Returns a callable ``objective(params) -> float`` giving chi2 + prior,
     the log-posterior up to a constant (chi2 is NOT divided by the degrees
@@ -705,6 +869,8 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
         objective.state['best']   — (best_total, best_params) seen so far
         objective.statistics(params, model_cross_sections) -> dict
             Diagnostics for supplied raw TALYS predictions, without a new run.
+        objective.scale          — quasi-likelihood s per bin (NaN for log)
+        objective.fit_objective  — 'log' or 'quasi_likelihood'
 
     Both callables share a single evaluation routine, so the loss, prior,
     checkpointing and debug printout are identical for every optimiser.
@@ -725,12 +891,14 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     PRIOR_STD   = float(script.get('prior_rel_std',   '0.15'))
     PRIOR_FLOOR = float(script.get('prior_abs_floor', '0.01'))
     DEBUG_EVERY = int(script.get(  'debug_every',     '10'))
+    OBJECTIVE   = fit_objective_name(script)
 
     n_fit = int(np.count_nonzero(mask))
     dof   = max(n_fit - len(opt_params), 1)
 
-    # Per-point uncertainty of ln(y): sigma_y / y from the data file's third
-    # column where it is positive, else exp_rel_err.
+    # Per-point relative uncertainty: sigma_y / y from the data file's third
+    # column where it is positive, else exp_rel_err. For the log objective it
+    # is the uncertainty of ln(y).
     with np.errstate(divide="ignore", invalid="ignore"):
         rel = np.asarray(y_err, dtype=float) / np.asarray(y_exp, dtype=float)
     sigma_ln = np.where(np.isfinite(rel) & (rel > 0.0), rel, EXP_REL_ERR)[mask]
@@ -739,9 +907,26 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     # grid) and averaged over each bin by talys_to_bins; without bin weights,
     # TALYS is compared at the bin centres directly (the previous behaviour).
 
-    # Prior width per parameter (None → no prior term)
-    prior_sigma = (PRIOR_STD * np.maximum(np.abs(X0), PRIOR_FLOOR)
-                   if PRIOR_STD > 0.0 else None)
+    # quasi_likelihood: residual (y - m) / (rel * s) with s fixed per bin at
+    # the TALYS bin average at the \opt x0, computed once here. Because s does
+    # not move with the parameters, the estimating equation
+    # sum (y - m) / s^2 dm/dtheta = 0 has zero mean when E[y] = m: the fit
+    # follows the arithmetic mean of fluctuating data, which is what the rate
+    # integrates. (The log objective follows the geometric mean instead, and
+    # a weight proportional to y or to m is biased low or high.)
+    if OBJECTIVE == 'quasi_likelihood':
+        if scale is None:
+            lo = np.array([op.lo for op in opt_params], dtype=float)
+            hi = np.array([op.hi for op in opt_params], dtype=float)
+            scale = quasi_likelihood_scale(cfg, y_exp, np.clip(X0, lo, hi))
+        scale = np.asarray(scale, dtype=float)
+        sigma_lin = sigma_ln * scale[mask]
+    else:
+        scale = np.full(len(y_exp), np.nan)
+
+    # Prior width per parameter (None → no prior term; inf → none on that one)
+    widths = prior_widths(opt_params, PRIOR_STD, PRIOR_FLOOR)
+    prior_sigma = widths if np.any(np.isfinite(widths)) else None
 
     # Length of the residual vector: data points (+ one entry per parameter
     # for the prior).  FAIL_RESID fills it when TALYS fails, so the least-
@@ -753,26 +938,35 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     state = {'count': 0, 'best': (np.inf, None), 'best_parts': None}
     lock  = threading.Lock()
 
+    def _data_residuals(y_t):
+        if OBJECTIVE == 'quasi_likelihood':
+            return (y_exp[mask] - y_t[mask]) / sigma_lin
+        # Log space. Clamp before taking logarithms; adding FLOOR would bias
+        # positive cross sections above the guard and change their relative
+        # residuals.
+        return (np.log(np.maximum(y_exp[mask], FLOOR))
+                - np.log(np.maximum(y_t[mask], FLOOR))) / sigma_ln
+
+    def _prior_residuals(params):
+        if prior_sigma is None:
+            return np.zeros(0)
+        return (params - X0) / prior_sigma
+
     def _residual_statistics(params, y_t):
-        # ── Log-space chi-square, as residuals ───────────────────────────────
+        # ── Chi-square, as residuals ─────────────────────────────────────────
         # sum(r_data**2) = chi2; NOT divided by dof, so chi2 + prior is the
         # log-posterior up to a constant and the prior keeps its configured
         # weight (dividing only chi2 by dof, as before, left the prior dof
         # times stronger than intended). chi2_red = chi2/dof is reported
-        # separately below for diagnostics.
-        # Clamp before taking logarithms; adding FLOOR would bias positive
-        # cross sections above the guard and change their relative residuals.
-        log_res  = (np.log(np.maximum(y_exp[mask], FLOOR))
-                    - np.log(np.maximum(y_t[mask], FLOOR))) / sigma_ln
-        r_data   = log_res
+        # separately below for diagnostics. Both objectives give chi2 in the
+        # same units (squared standard deviations), so the Gaussian prior
+        # below keeps its meaning with either.
+        r_data   = _data_residuals(y_t)
         chi2     = float(np.sum(r_data ** 2))
         chi2_red = chi2 / dof
 
         # ── Gaussian prior, as residuals ─────────────────────────────────────
-        if prior_sigma is not None:
-            r_prior = (params - X0) / prior_sigma
-        else:
-            r_prior = np.zeros(0)
+        r_prior = _prior_residuals(params)
         prior = float(np.sum(r_prior ** 2))
 
         total = chi2 + prior
@@ -844,22 +1038,74 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
         r, _ = _evaluate(params)
         return np.full(n_resid, FAIL_RESID) if r is None else r
 
-    def statistics(params, model_cross_sections):
+    def statistics(params, model_cross_sections, diagnostics=False):
         """Return objective, chi-square, prior, and degrees of freedom.
 
         Predictions are raw TALYS cross sections in mb on the configured bin
         grid. A mismatched sample count raises ValueError. No native run or
         best-trial state update is performed.
+
+        diagnostics=True adds arrays for the saved fit: fit_objective,
+        fit_scale (s per bin; NaN for the log objective), fit_mask,
+        chi2_residuals (per bin, NaN outside the fit; their squares sum to
+        chi2), prior_residuals and prior_sigma (inf = no prior) per parameter.
         """
         values = talys_to_bins(model_cross_sections, cfg, len(y_exp))
         if values is None:
             raise ValueError('TALYS output does not match the experimental bin grid')
-        return _residual_statistics(np.asarray(params, dtype=float), values)[2]
+        params = np.asarray(params, dtype=float)
+        parts = _residual_statistics(params, values)[2]
+        if diagnostics:
+            per_bin = np.full(len(y_exp), np.nan)
+            per_bin[mask] = _data_residuals(values)
+            parts.update(fit_objective=OBJECTIVE, fit_scale=scale.copy(),
+                         fit_mask=np.asarray(mask, dtype=bool).copy(), chi2_residuals=per_bin,
+                         prior_residuals=(_prior_residuals(params) if prior_sigma is not None
+                                          else np.zeros(len(params))),
+                         prior_sigma=widths.copy())
+        return parts
 
     objective.statistics = statistics
     objective.residuals = residuals
     objective.state     = state
+    objective.scale     = scale
+    objective.fit_objective = OBJECTIVE
     return objective
+
+
+_OBJECTIVE_ALIASES = {
+    'log': 'log', 'ln': 'log', 'log_chi2': 'log',
+    'quasi_likelihood': 'quasi_likelihood', 'quasi-likelihood': 'quasi_likelihood',
+    'ql': 'quasi_likelihood',
+}
+
+
+def fit_objective_name(script: dict) -> str:
+    """'log' (default) or 'quasi_likelihood', from fit_objective in [talys]."""
+    text = str(script.get('fit_objective', 'log')).strip().lower()
+    if text not in _OBJECTIVE_ALIASES:
+        raise ValueError(f"fit_objective must be 'log' or 'quasi_likelihood', got {text!r}")
+    return _OBJECTIVE_ALIASES[text]
+
+
+def quasi_likelihood_scale(cfg: dict, y_exp: np.ndarray, x0: np.ndarray) -> np.ndarray:
+    """
+    Fixed per-bin scale s of the quasi-likelihood residual: the TALYS bin
+    average at x0 (one TALYS run). Bins where TALYS fails or gives s <= 0
+    fall back to the data value y_exp.
+    """
+    y_exp = np.asarray(y_exp, dtype=float)
+    out = run_talys_get_xs(np.asarray(x0, dtype=float), cfg)
+    s = talys_to_bins(out[1], cfg, len(y_exp)) if out is not None else None
+    if s is None:
+        print("[quasi_likelihood] TALYS failed at x0; the scale s falls back to the data.", flush=True)
+        return y_exp.copy()
+    s = np.asarray(s, dtype=float)
+    bad = ~(np.isfinite(s) & (s > 0.0))
+    if bad.any():
+        print(f"[quasi_likelihood] {int(bad.sum())} bin(s) with TALYS(x0) <= 0; "
+              "their scale s falls back to the data.", flush=True)
+    return np.where(bad, y_exp, s)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -888,7 +1134,10 @@ def run_least_squares(obj, x0: np.ndarray, cfg: dict):
     because each TALYS run is a separate process in its own scratch dir.
 
     Returns a scipy OptimizeResult with the fields main() expects:
-        x, fun (scalar loss), success, message, nfev (total TALYS runs).
+        x, fun (scalar loss), success, message, nfev (total TALYS runs),
+        and jac: the Jacobian of the residual vector (data rows in fit-mask
+        order, then one prior row per parameter if there is a prior) at x,
+        from which a covariance (J^T J)^-1 can be built later.
     """
     from concurrent.futures import ThreadPoolExecutor
     from scipy.optimize import least_squares, OptimizeResult
@@ -962,7 +1211,30 @@ def run_least_squares(obj, x0: np.ndarray, cfg: dict):
         nfev    = obj.state['count'],           # total TALYS runs, incl. Jacobians
         nit     = ls.nfev,
         njev    = ls.njev,
+        jac     = ls.jac,
     )
+
+
+BOUND_TOLERANCE = 1e-3    # a parameter within this fraction of its range of a bound is "at" it
+
+
+def parameter_diagnostics(opt_params, params_best, jacobian=None) -> dict:
+    """
+    Per-parameter records for the saved fit: param_x0, param_lo, param_hi
+    (the bounds used), at_lower_bound / at_upper_bound (within
+    BOUND_TOLERANCE of the range), and the final least-squares Jacobian of
+    the residual vector (an empty (0, n) array for Powell / Nelder-Mead).
+    """
+    p = np.asarray(params_best, dtype=float)
+    lo = np.array([op.lo for op in opt_params], dtype=float)
+    hi = np.array([op.hi for op in opt_params], dtype=float)
+    tol = BOUND_TOLERANCE * (hi - lo)
+    jac = (np.asarray(jacobian, dtype=float) if jacobian is not None
+           else np.zeros((0, len(opt_params))))
+    return {'param_x0': np.array([op.x0 for op in opt_params], dtype=float),
+            'param_lo': lo, 'param_hi': hi,
+            'at_lower_bound': p <= lo + tol, 'at_upper_bound': p >= hi - tol,
+            'jacobian': jac}
 
 
 def fit_mask(x_exp, y_exp, e_min: float, e_max: float = np.inf, sigma_floor: float = 1e-10):
@@ -1146,6 +1418,8 @@ def write_optimization_output(
     lines.append(f"Min reduced chi-square: {chi2_red:.6g}\n")
     if info:
         objective_value = info.get('objective', res.fun)
+        if 'fit_objective' in info:
+            lines.append(f"Data term   : {info['fit_objective']}\n")
         lines.append(f"Objective   : chi2 + prior = {objective_value:.6g} "
                      f"(chi2 = {info['chi2']:.6g}, prior = {info['prior']:.6g}, dof = {info['dof']})\n")
         if all(key in info for key in ['e_fit_min', 'talys_points_per_bin', 'bin_width']):
@@ -1488,9 +1762,9 @@ def main():
     # behaviour). Comparing TALYS's value at a bin centre to the bin-averaged
     # data is biased for a steep cross section, growing with the bin width --
     # exactly the effect a bin-width study is trying to measure.
-    N_PER_BIN = int(script.get('talys_points_per_bin', '3'))
     BIN_WIDTH = exp_bin_width(exp_file, x_exp, script)
     GRID_STEP = float(script['talys_grid_step']) if script.get('talys_grid_step') else None
+    N_PER_BIN = int(script.get('talys_points_per_bin', default_points_per_bin(GRID_STEP)))
     talys_where = configure_talys_energies(cfg, x_exp, BIN_WIDTH, N_PER_BIN, GRID_STEP)
     print(f"[talys_opt] data bins: width {BIN_WIDTH:g} MeV; TALYS {talys_where}; "
           f"fit window {_fit_window_text(E_FIT_MIN, E_FIT_MAX)}, data above {SIGMA_FLOOR:g} mb "
@@ -1551,10 +1825,14 @@ def main():
     obj = make_objective(cfg, x_exp, y_exp, y_err, mask,
                          checkpoint_path=checkpoint_path, checkpoint_key=checkpoint_key)
 
+    widths = prior_widths(opt_params, float(script.get('prior_rel_std', '0.15')),
+                          float(script.get('prior_abs_floor', '0.01')))
     print(f"\nOptimising {len(opt_params)} parameter(s):")
-    for op in opt_params:
-        print(f"  {op.name:20s}  x0={op.x0}  bounds=[{op.lo}, {op.hi}]")
-    print(f"\nMethod: {method}  |  maxiter: {maxiter}  |  E_fit_min: {E_FIT_MIN} MeV")
+    for op, width in zip(opt_params, widths):
+        prior_text = f"prior sigma={width:.4g}" if np.isfinite(width) else "no prior"
+        print(f"  {op.name:20s}  x0={op.x0}  bounds=[{op.lo:.6g}, {op.hi:.6g}]  {prior_text}")
+    print(f"\nMethod: {method}  |  maxiter: {maxiter}  |  E_fit_min: {E_FIT_MIN} MeV  |  "
+          f"objective: {obj.fit_objective}")
     print("=" * 60)
 
     def callback(xk):
@@ -1584,9 +1862,10 @@ def main():
     x_t, y_t = out_xs
     # At a finite evaluation limit, a trial probe can differ from the returned
     # parameters. Associate diagnostics with the parameters and curve we save.
-    fit_info = obj.statistics(params_best, y_t)
+    fit_info = obj.statistics(params_best, y_t, diagnostics=True)
     fit_info.update(optimizer_objective=float(res.fun), e_fit_min=E_FIT_MIN, e_fit_max=E_FIT_MAX,
                     exp_sigma_floor=SIGMA_FLOOR, talys_points_per_bin=N_PER_BIN, bin_width=BIN_WIDTH)
+    fit_info.update(parameter_diagnostics(opt_params, params_best, getattr(res, 'jac', None)))
     if GRID_STEP:
         fit_info.update(talys_grid_step=GRID_STEP)
     y_bin = talys_to_bins(y_t, cfg, len(y_exp))

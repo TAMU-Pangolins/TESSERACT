@@ -12,6 +12,7 @@ extract  One sequential, read-only pass over study directories -> compact CSVs.
 analyse  CSVs -> summary tables (completion, fit/truth, cluster effect, arm
          comparisons) with bootstrap CIs.
 check_pairing  Verify that two study directories share (E_r, J) ladders.
+floor    Rate against the data sensitivity floor (exp_sigma_floor): table and plot.
 
 See docs/workflows.md ("Fit-versus-truth study analysis") for the definitions.
 """

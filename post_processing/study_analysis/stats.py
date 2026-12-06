@@ -268,6 +268,17 @@ def paired_ratio(ln_a, ln_b, groups=None, n_boot: int = DEFAULT_N_BOOT,
     return bootstrap(stats_, [a[keep] - b[keep]], groups=g, n_boot=n_boot, rng=rng)
 
 
+def median_factor(ln_x, groups=None, n_boot: int = DEFAULT_N_BOOT,
+                  rng: Optional[np.random.Generator] = None) -> Tuple[float, float, float]:
+    """exp(median ln x) over the finite runs with a stratified bootstrap CI: (estimate, ci16, ci84)."""
+    ln_x = np.asarray(ln_x, dtype=float)
+    keep = np.isfinite(ln_x)
+    g = None if groups is None else np.asarray(groups)[keep]
+    res = bootstrap({'m': lambda x, groups: log_quantile_factor(x, 50.0)}, [ln_x[keep]],
+                    groups=g, n_boot=n_boot, rng=rng)
+    return res['m']
+
+
 def fit_truth_summary(fit, truth, groups=None, n_boot: int = DEFAULT_N_BOOT,
                       rng: Optional[np.random.Generator] = None) -> Dict[str, Tuple[float, float, float]]:
     """

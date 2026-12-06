@@ -72,6 +72,22 @@ and rates in cm³ mol⁻¹ s⁻¹. A missing channel output is reported; the opt
 does not substitute another ejectile's rate. This selection does not cause TALYS
 to generate rate files that the installed version does not support.
 
+### TALYS fit objective, priors and diagnostics
+
+The default fit minimises chi^2 in ln σ, which follows the local geometric mean of
+fluctuating resonant data, while the rate needs the arithmetic mean. For fit-versus-truth
+studies, set `fit_objective = quasi_likelihood`: a linear residual divided by a per-bin
+scale that is fixed at the TALYS prediction at x0, which is unbiased for the arithmetic
+mean.
+
+- `fit_constraints = evaluator`, or `prior=`/`prior_abs=`/`box=`/`box_abs=` on `\opt`
+  lines, restricts the parameters to evaluator-style ranges with their own prior widths.
+- On a fixed TALYS grid, bins are averaged over 20 Gauss-Legendre nodes by default.
+- Each npz records the objective, the scale, chi^2 per bin, bound flags and the final
+  Jacobian.
+
+Details are in [configuration](configuration.md#talys).
+
 ## Fit-versus-truth study analysis
 
 `post_processing/study_analysis/` turns a study (one directory per arm, each holding
@@ -88,7 +104,35 @@ python -m post_processing.study_analysis.analyse --in ANALYSIS --out ANALYSIS/ta
     --pool 18Ne 22Mg 26Si 30S 34Ar --headline dE0.2_Emin0_Emaxnone_sig1e-2
 # 3. check that arms assumed to share ladders really do (exit status 1 on any mismatch)
 python -m post_processing.study_analysis.check_pairing STUDY/study_sf_ld1_cl0 STUDY/study_sf_ld1_cl2
+# 4. the rate against the data sensitivity floor, one family of settings
+python -m post_processing.study_analysis.floor --table ANALYSIS/tables/floor_systematics.csv \
+    --arm ld1_cl0 --family dE0.2_Emin0_Emaxnone --out ANALYSIS/tables/floor_ld1_cl0_dE0.2.png
 ```
+
+`analyse --x0 X0.csv` adds the no-fit TALYS baseline, i.e. TALYS at the `\opt` x0, to
+`fit_truth.csv` and `floor_systematics.csv`. The CSV has one row per target, with a `target`
+column and an `x0_<T9>` column per temperature (rate in cm³ mol⁻¹ s⁻¹). Because the `[talys]`
+block is the same in every arm, one baseline per target serves all arms. `fit_truth.csv` also
+gives `frac_at_bound`, the fraction of fits with a parameter at a bound, for npz files that
+record bound flags. `fits.csv` carries `sigma_floor`, `objective` and `n_at_bound` from each
+npz; older npz files leave these as NaN or `log`.
+
+**Sensitivity floor.** `exp_sigma_floor` stands in for an experiment's sensitivity. That
+depends on the apparatus and the beam intensity, so no single value is right; the analysis
+reports how the rate depends on it instead.
+
+- A *family* is a set of settings that differ only in their `_sig<floor>` token. A setting
+  without the token has the fitter's default floor, 1e-10 mb.
+- `floor_systematics.csv` has one row per target (and pooled), arm, family, T9 and floor. Each
+  row gives, with bootstrap 68 % CIs:
+  - fit/truth (16/50/84 %) and skill;
+  - x0/truth, with `--x0`;
+  - `fit_vs_ref`: the paired per-run ratio of the fitted rate to the same run's fit at the
+    family's lowest floor, with its 16–84 % run spread. This is the direct systematic.
+- `summary.md` lists the pooled rows.
+- The `floor` command draws one column per T9:
+  - top row: fit/truth with x0/truth dashed;
+  - bottom row: `fit_vs_ref`.
 
 RatesMC.out is read by its header (2.11 and 2.2+ layouts); any other layout aborts the
 extraction. All ratios are factors, quoted as the median with the 16–84 % run spread, and
@@ -98,12 +142,13 @@ each target, jointly across paired arms).
 | Quantity | Definition |
 | --- | --- |
 | fit/truth | exp of the 16/50/84 % percentiles of ln(fit/truth) over runs |
+| x0/truth | the same for the no-fit TALYS baseline (`--x0`): a fit adds information only where it beats this |
 | skill | $1 - \mathrm{Var}[\ln(\mathrm{fit}/\mathrm{truth})] / \mathrm{Var}[\ln \mathrm{truth}]$; 1 = follows the run-to-run truth (up to a constant bias), 0 = no better than a constant, < 0 = worse |
 | corr | correlation of ln fit with ln truth (NaN when the fit is the same in every run) |
 | captured share | slope of $\ln(\mathrm{fit}_2/\mathrm{fit}_0)$ on $\ln(\mathrm{truth}_2/\mathrm{truth}_0)$ through the origin, over paired runs; 0 = the fit does not move, 1 = full capture. Runs whose truth does not move carry no weight, so it is stable in the `all` group, where most runs have no cluster contribution |
 | `captured_share_median` | $\mathrm{median}\,\ln(\mathrm{fit}_2/\mathrm{fit}_0) / \mathrm{median}\,\ln(\mathrm{truth}_2/\mathrm{truth}_0)$; NaN unless the median truth shift is at least ×1.1 either way (it blows up as that median nears 1). Quote it for dominant-cluster runs only |
 | `legacy_ratio_share` | median of $(\mathrm{fit}_2/\mathrm{fit}_0)/(\mathrm{truth}_2/\mathrm{truth}_0)$, the old definition, which scores a static fit as 1/truth shift |
-| `share_flag` | `truth_shift_ci_includes_1` or `few_runs` (< 5 paired runs): do not quote the share of the row. `median_share_withheld` (median truth shift < ×1.1) and `median_share_disagrees_with_slope` (median share more than one slope-CI width outside the slope CI) concern the secondary median share only. `*_boot_finite` columns give the fraction of bootstrap replicates in which a statistic was defined |
+| `share_flag` | `truth_shift_ci_includes_1` or `few_runs` (< 5 paired runs): do not quote the share of the row. `median_share_withheld` (median truth shift < ×1.1) and `median_share_disagrees_with_slope` (median share outside the slope CI by more than the larger of one slope-CI width and 25 % of the slope) concern the secondary median share only. `*_boot_finite` columns give the fraction of bootstrap replicates in which a statistic was defined |
 | completion flag | `complete` (≥ 95 % of truth runs have a fit), else `selected` if failed and completed runs differ in ln truth, top-component share or the dominant-cluster flag (two-sample KS, p < 0.05 divided by the number of properties tested; Mann–Whitney p is kept as a secondary column), `underpowered` if fewer than 10 runs failed (too few for the test), `random_failures` if not, `untested` if nothing could be compared, `no_fits` if no run has a fit. `:missing_or_crashed` is appended when some failed runs have no npz: a run not yet done and a crash without output cannot be told apart from the files (an unreadable npz is counted separately). A truncated RatesMC.out is a failed truth (`n_truth_truncated`), not a run |
 
 In pooled rows every share, skill and corr is the equal-weight mean over targets of the

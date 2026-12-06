@@ -280,26 +280,87 @@ Step 3 fits TALYS to each integrated file. Keys listed below are read by
 `talys_opt_with_unc.py`; **every other key is written to `talys.inp`
 verbatim** as `key value` (e.g. `channels = y`, `ldmodel = 5`). The
 parameters to fit go between two `\opt` lines, one per line as
-`keyword [qualifiers] x0 lo hi`.
+`keyword [qualifiers] x0 lo hi [option=value ...]`.
 
-The objective is chi^2 + prior in ln(sigma) (not divided by dof, so it is the
+The objective is chi^2 + prior (not divided by dof, so it is the
 log-posterior up to a constant); chi^2/dof is reported and written as
 `Min reduced chi-square`. The prior is Gaussian about x0 with width
-`prior_rel_std * max(|x0|, prior_abs_floor)` per parameter.
+`prior_rel_std * max(|x0|, prior_abs_floor)` per parameter, unless the
+parameter's line or `fit_constraints` sets its own width (below).
+
+**Data term (`fit_objective`).**
+
+- `log` (default, unchanged): chi^2 = Σ [(ln y − ln m)/r]², with y the data,
+  m the TALYS bin average and r the relative uncertainty. Its minimum is the
+  local *geometric* mean of the data. For resonant data, which fluctuate from
+  bin to bin, that lies below the arithmetic mean that the rate integrates:
+  ×0.70 in the Gamow window at dE 0.01 MeV, ×0.88 at dE 0.2 MeV in the
+  fit-versus-truth study.
+- `quasi_likelihood`: chi^2 = Σ [(y − m)/(r s)]², where s is fixed per bin at
+  the TALYS bin average at the `\opt` x0. It is computed once with one extra
+  TALYS run; where TALYS fails or gives s ≤ 0, s falls back to the data value.
+  Because s does not move with the parameters, the estimating equation
+  Σ (y − m)/s² ∂m/∂θ = 0 has zero mean when E[y] = m, so the fit follows the
+  *arithmetic* mean.
+  - Weighting by the data (σ = r y) would be biased low, dominated by the
+    inter-resonance minima.
+  - Weighting by the model (σ = r m) would be biased high.
+  - Expect a larger run-to-run spread at fine binning: resonance peaks now
+    carry weight. That spread is honest variance, not bias.
+  - chi^2 is in squared standard deviations under either objective, so the
+    prior keeps its meaning.
+
+**Per-parameter priors and bounds.** Options after `x0 lo hi` apply to that
+parameter only. Lines without options parse exactly as before.
+
+| Option | Meaning |
+| --- | --- |
+| `prior=<r>` | Prior width r · max(\|x0\|, `prior_abs_floor`); `0` or `none` = no prior on this parameter. |
+| `prior_abs=<w>` | Prior width `w` in the parameter's units, e.g. MeV for `E0`. Use it for parameters near zero, where a relative width freezes them: 10 % of an E0 of −0.04 MeV is 0.004 MeV. |
+| `box=<r>` | Narrow the bounds to x0 ∓ r·\|x0\|. |
+| `box_abs=<w>` | Narrow the bounds to x0 ∓ w. |
+
+A box only narrows: `lo hi` remain hard limits.
+
+`fit_constraints = evaluator` applies an evaluator-style preset, keyed by the
+TALYS keyword. Options written on a line take precedence over the preset, and
+keywords the preset does not list keep their line's bounds and prior (a
+message names them).
+
+| Keyword | Bounds | Prior (1σ) |
+| --- | --- | --- |
+| OMP geometry: `rvadjust`, `avadjust`, `rwadjust`, `awadjust`, `rvdadjust`, `avdadjust`, `rwdadjust`, `awdadjust`, `rvsoadjust`, `avsoadjust`, `rwsoadjust`, `awsoadjust`, `rcadjust` | x0 ∓ 15 % | 10 % |
+| Level density `a`, `T` (x0 are the TALYS/RIPL defaults) | x0 ∓ 20 % | 10 % (half the box) |
+| Level density `E0` | x0 ∓ 1 MeV | 0.5 MeV (absolute) |
+
+The same constraints written out on the lines, for an (a,p) fit on 22Mg:
+
+```
+fit_constraints = none        # or evaluator, and drop the options below
+\opt
+rvadjust a   1.0     0.5  10.0   box=0.15  prior=0.10
+avadjust a   1.0     0.5  10.0   box=0.15  prior=0.10
+T  13 25     2.167   0.1  10.0   box=0.20  prior=0.10
+a  13 25     3.844   1.0  10.0   box=0.20  prior=0.10
+E0 13 25    -1.328  -5.0   5.0   box_abs=1.0  prior_abs=0.5
+\opt
+```
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `exp_file` | from `[integration]` | File to fit when `[integration]` is absent; `{run}` is replaced by the run index. |
 | `talys_output_dir` | `talys_opt` | Output root; results go to `RUN_j/`, the shared log to `talys_optimization.out`. |
 | `exp_energy_frame` | `cm` | Frame of the data energies. `cm`: converted to projectile lab energies for TALYS (AME2020 masses) and back. `lab`: no conversion. |
-| `talys_points_per_bin` | `3` | Gauss-Legendre energies per bin at which TALYS runs; TALYS is averaged over the same bins as the data. `1` = bin centres. |
+| `talys_points_per_bin` | `20` with `talys_grid_step`, else `3` | Gauss-Legendre energies per bin; TALYS is averaged over the same bins as the data. `1` = bin centres. With `talys_grid_step` the nodes are interpolated from the fixed grid, so 20 nodes cost no extra TALYS energies (the grid only spans the slightly wider node range). They average a 2 MeV sub-barrier bin to better than 0.1 %. 3 nodes were low by ×0.40–0.92 for a first bin of 0.1–2.1 MeV, and the fit pushed its curve up to match. Without a grid, every node is a TALYS energy, so the default stays 3 there. **Changed from 3 to 20 (grid runs) on 2026-12-06.** This alters results for dE ≥ 0.5 MeV, not for dE ≤ 0.2 MeV. On saved dE 2.0 fits at T9 = 1, the Gamow-weighted bin averages at fixed parameters rise by ×1.08 (18Ne) to ×2.5 (38Ca). They are unchanged to 0.1 % at dE ≤ 0.2. Set `talys_points_per_bin = 3` to reproduce older runs. |
 | `talys_grid_step` | unset | Run TALYS once per evaluation on a fixed grid of this spacing (MeV) across the data range, instead of at `talys_points_per_bin` energies in every bin. Its cross section is interpolated (ln σ linear in E^-1/2) to each bin's `talys_points_per_bin` Gauss-Legendre nodes and averaged with the same weights, so narrow bins no longer multiply the number of TALYS energies. For a Gamow-shaped cross section (α on A ≈ 20-40, 0.2-10 MeV) a 0.05 MeV step (about 200 energies) reproduces the per-bin averages to 0.04% from 0.5 MeV up and 0.25% from 0.2 MeV, for bins from 0.01 to 1 MeV; structure that the interpolation cannot follow, such as a channel threshold, needs a finer step there. TALYS accepts a limited number of incident energies, so keep the grid to a few hundred points. Unset: the per-bin energies, as before. |
 | `exp_bin_width` | from the file | Bin width (MeV); else the `dE=` in the file header, the `_dE_<w>` in its name, or the median spacing. |
 | `e_fit_min` | `2.0` | Only bins with E >= e_fit_min (MeV) enter chi^2. |
 | `e_fit_max` | unset | Only bins with E <= e_fit_max (MeV) enter chi^2, e.g. to leave out energies where the sampled resonances overlap strongly. Unset: no upper limit. |
 | `exp_sigma_floor` | `1e-10` | Only bins whose data cross section exceeds this value (mb) enter chi^2, standing in for an experiment's sensitivity: lower bins are treated as unmeasured and TALYS extrapolates through them. Combines with `e_fit_min`/`e_fit_max`. The default only drops empty bins. |
 | `exp_rel_err` | `0.10` | Relative uncertainty of points without one (the data file's third column, an absolute uncertainty, is used where present). |
-| `prior_rel_std` | `0.15` | Relative prior width; `0` disables the prior. |
+| `fit_objective` | `log` | Data term: `log` (chi^2 in ln σ) or `quasi_likelihood` (also `ql`): linear residual with a fixed per-bin scale. See above. |
+| `fit_constraints` | `none` | `evaluator`: preset bounds and priors per TALYS keyword. See above. |
+| `prior_rel_std` | `0.15` | Relative prior width for parameters without their own; `0` disables it. |
 | `prior_abs_floor` | `0.01` | Floor on \|x0\| in the prior width. |
 | `talys_xs_file` | unset | TALYS output file to read. Otherwise `<proj><ejec>.tot` (e.g. `ap.tot`), then the exclusive-channel `xsNNNNNN.tot` (e.g. `xs010000.tot` for (a,p), requested with `channels = y` and `filechannels = y`). The rate is read from `astrorate.<ejectile>`. |
 | `method` | `Powell` | `Powell`, `Nelder-Mead` (scipy `minimize`), or `least_squares` (also `lsq`, `trf`). |
@@ -352,6 +413,22 @@ and memory/storage controls remain under
 
 Saved fit archives include `y_xs_binned`, `objective`, `chi2`, `chi2_red`,
 `prior`, `dof`, `e_fit_min`, `bin_width`, and `talys_points_per_bin`.
+Since 2026-12-06 they also include:
+
+- `fit_objective` (`log` or `quasi_likelihood`).
+- `fit_scale`: s per bin. NaN for `log`.
+- `fit_mask`: the bins in chi^2.
+- `chi2_residuals`: per bin, NaN outside the fit. Their squares sum to `chi2`.
+- `prior_residuals` and `prior_sigma` per parameter. `prior_sigma` is inf where a
+  parameter has no prior.
+- `param_x0`, `param_lo` and `param_hi`: the bounds used.
+- `at_lower_bound` and `at_upper_bound`: within 0.1 % of the range.
+- `jacobian`: the final least-squares Jacobian of the residual vector. Its rows
+  are the fit bins in mask order, then one prior row per parameter when there
+  is a prior. A covariance follows as (JᵀJ)⁻¹. It is an empty (0, n) array for
+  Powell and Nelder-Mead.
+
+Readers of older archives see none of these keys.
 These values describe the saved parameter vector and predictions.
 `optimizer_objective` retains the solver's reported objective for comparison.
 Energy and bin-width quantities use the configured experimental energy frame

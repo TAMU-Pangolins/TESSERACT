@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 
-from post_processing.study_analysis import analyse, extract, pairing, readers, stats
+from post_processing.study_analysis import analyse, extract, floor, pairing, readers, stats
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'study_analysis'
 NO_PAUSE = extract._Pacer(every=0)
@@ -236,6 +236,19 @@ class ShareEstimatorTest(unittest.TestCase):
         self.assertLess(res['captured_share'][0], 0.6)
         self.assertIn('median_share_disagrees_with_slope', analyse.share_flag(res))
 
+    def test_disagreement_tolerance_is_relative_to_the_slope(self):
+        def res(slope, lo, hi, median):
+            return {'truth_shift': (2.0, 1.8, 2.2), 'n': (50, np.nan, np.nan),
+                    'captured_share': (slope, lo, hi), 'captured_share_median': (median, np.nan, np.nan)}
+        # A narrow CI (width 0.04): 1.15 is outside one CI width but within 25 % of the slope
+        self.assertEqual(analyse.share_flag(res(1.0, 0.98, 1.02, 1.15)), '')
+        self.assertEqual(analyse.share_flag(res(1.0, 0.98, 1.02, 0.80)), '')
+        self.assertIn('median_share_disagrees_with_slope', analyse.share_flag(res(1.0, 0.98, 1.02, 1.30)))
+        self.assertIn('median_share_disagrees_with_slope', analyse.share_flag(res(1.0, 0.98, 1.02, 0.70)))
+        # A wide CI keeps the CI width as the tolerance
+        self.assertEqual(analyse.share_flag(res(0.4, 0.2, 0.6, 0.95)), '')
+        self.assertIn('median_share_disagrees_with_slope', analyse.share_flag(res(0.4, 0.2, 0.6, 1.05)))
+
 
 class FailureSelectionTest(unittest.TestCase):
     def test_failures_selected_on_the_truth_are_detected(self):
@@ -391,6 +404,14 @@ class ReaderTest(unittest.TestCase):
             self.assertEqual(fit['fit'][0.5], 1e-9)
             self.assertTrue(np.isnan(fit['fit'][1.0]) and np.isnan(fit['fit'][3.0]))
             self.assertAlmostEqual(fit['e_lo'], 1.1 - 0.1)
+            self.assertEqual((fit['sigma_floor'], fit['objective']), (0.0, 'log'))     # older npz: log objective
+            self.assertTrue(np.isnan(fit['n_at_bound']))
+            newer = Path(d) / 'newer.npz'
+            np.savez(newer, x_rate=np.array([1.0]), y_best_rate=np.array([2.0]), x_exp=x_exp, y_exp=x_exp,
+                     e_fit_min=0.0, exp_sigma_floor=1e-3, bin_width=0.2, chi2=1.0, fit_objective='quasi_likelihood',
+                     at_lower_bound=np.array([True, False, False]), at_upper_bound=np.array([False, True, False]))
+            fit = readers.read_fit(newer, (1.0,))
+            self.assertEqual((fit['sigma_floor'], fit['objective'], fit['n_at_bound']), (1e-3, 'quasi_likelihood', 2.0))
             broken = Path(d) / 'broken.npz'
             broken.write_bytes(b'not a zip')
             self.assertTrue(readers.read_fit(broken, (1.0,))['status'].startswith('unreadable'))
@@ -421,6 +442,107 @@ def _write_run(study, tag, rx, j, rates, top, fit, settings, ladder):
         np.savez(out / f'talys_results_run{j}.npz', x_rate=np.array(sorted(fit)), y_best_rate=np.array(
             [fit[t] for t in sorted(fit)]), x_exp=np.array([1.0, 1.2]), y_exp=np.array([1.0, 1.0]),
             e_fit_min=0.0, e_fit_max=np.inf, exp_sigma_floor=0.0, bin_width=0.2, chi2=1.0)
+
+
+def _write_floor_study(root, floors, bias, n=16, x0=None, seed=12):
+    """A one-target study tree whose fit/truth is bias[floor] times a per-run error shared by all floors."""
+    tag, rx = '22Mg_ap_25Al', '22Mg(a,p)25Al'
+    rng = np.random.default_rng(seed)
+    truth = np.exp(rng.normal(-5, 1, n))
+    err = np.exp(rng.normal(0, 0.3, n))
+    t9s = (0.5, 1.0)
+    for j in range(n):
+        run = root / tag / 'resonances' / rx / f'RUN_{j}'
+        run.mkdir(parents=True, exist_ok=True)
+        (run / 'RatesMC.out').write_text(_ratesmc_out({t: truth[j] for t in t9s}))
+        for setting, fl in floors.items():
+            out = root / tag / 'talys_opt' / setting / f'RUN_{j}'
+            out.mkdir(parents=True, exist_ok=True)
+            np.savez(out / f'talys_results_run{j}.npz', x_rate=np.array(t9s),
+                     y_best_rate=np.array([truth[j] * err[j] * bias[setting]] * 2), x_exp=np.array([1.0, 1.2]),
+                     y_exp=np.array([1.0, 1.0]), e_fit_min=0.0, e_fit_max=np.inf, exp_sigma_floor=fl,
+                     bin_width=0.2, chi2=1.0, fit_objective='quasi_likelihood',
+                     at_lower_bound=np.array([False, j % 4 == 0]), at_upper_bound=np.array([False, False]))
+    (root / tag / 'resonances' / rx / f'{rx}_meta.json').write_text(
+        json.dumps({'resonance': {'runs': {str(j): {'seed': j} for j in range(n)}}}))
+    return tag, rx, t9s, truth, err
+
+
+class FloorSystematicsTest(unittest.TestCase):
+    """fit/truth, x0/truth and the paired change with the sensitivity floor, per family."""
+
+    FLOORS = {'dE0.2_Emin0_Emaxnone': 1e-10, 'dE0.2_Emin0_Emaxnone_sig1e-4': 1e-4,
+              'dE0.2_Emin0_Emaxnone_sig1e-2': 1e-2, 'dE0.5_Emin0_Emaxnone': 1e-10}
+    BIAS = {'dE0.2_Emin0_Emaxnone': 1.0, 'dE0.2_Emin0_Emaxnone_sig1e-4': 1.25,
+            'dE0.2_Emin0_Emaxnone_sig1e-2': 1.6, 'dE0.5_Emin0_Emaxnone': 1.0}
+
+    def test_split_setting(self):
+        self.assertEqual(floor.split_setting('dE0.2_Emin0_Emaxnone_sig1e-2'), ('dE0.2_Emin0_Emaxnone', 1e-2))
+        self.assertEqual(floor.split_setting('dE0.2_sig3.5e-05_Emin2'), ('dE0.2_Emin2', 3.5e-5))
+        self.assertEqual(floor.split_setting('dE0.2_Emin0_Emaxnone'), ('dE0.2_Emin0_Emaxnone', None))
+
+    def test_extract_analyse_and_plot_recover_the_injected_floor_dependence(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            tag, rx, t9s, truth, err = _write_floor_study(root / 'arm', self.FLOORS, self.BIAS)
+            x0_csv = root / 'x0.csv'
+            x0_csv.write_text("target,x0_0.5,x0self_0.5,x0_1\n22Mg,%.17g,0,%.17g\n" % (2 * np.exp(-5), 2 * np.exp(-5)))
+            extract.extract({'ld1_cl0': str(root / 'arm')}, [('22Mg', tag, rx)], root / 'csv', runs=16, t9s=t9s,
+                            pace=NO_PAUSE, log=lambda *a, **k: None)
+            with open(root / 'csv' / 'fits.csv') as fh:
+                header = fh.readline().strip().split(',')
+            self.assertEqual(header[-3:], ['sigma_floor', 'objective', 'n_at_bound'])
+            tables = analyse.analyse(root / 'csv', root / 'out', n_boot=200, seed=0, x0_path=x0_csv)
+            header, rows = tables['floor_systematics']
+            rows = [dict(zip(header, r)) for r in rows]
+            self.assertEqual({r['family'] for r in rows}, {'dE0.2_Emin0_Emaxnone'})      # dE0.5 has one floor
+            for r in rows:
+                with self.subTest(target=r['target'], T9=r['T9'], floor=r['sigma_floor']):
+                    b = self.BIAS[r['setting']]
+                    self.assertAlmostEqual(r['sigma_floor'], self.FLOORS[r['setting']])
+                    self.assertAlmostEqual(r['p50'], b * float(np.exp(np.median(np.log(err)))), delta=1e-4 * b)
+                    self.assertAlmostEqual(r['fit_vs_ref'], b, delta=1e-4 * b)      # paired: the run error cancels
+                    self.assertAlmostEqual(r['fit_vs_ref_p16'], b, delta=1e-4 * b)
+                    self.assertLessEqual(r['fit_vs_ref_ci16'], r['fit_vs_ref'] + 1e-9)
+                    self.assertAlmostEqual(r['x0_truth'], float(np.exp(np.median(np.log(2 * np.exp(-5) / truth)))),
+                                           delta=1e-4)
+                    self.assertEqual(r['is_reference'], r['sigma_floor'] == 1e-10)
+                    self.assertAlmostEqual(r['frac_at_bound'], 0.25)
+                    self.assertEqual(r['n'], 16)
+            ft = [dict(zip(tables['fit_truth'][0], r)) for r in tables['fit_truth'][1]]
+            self.assertTrue(all(np.isfinite(r['x0_truth']) for r in ft))
+            self.assertIn('Rate vs data sensitivity floor', (root / 'out' / 'summary.md').read_text())
+            png = root / 'floor.png'
+            floor.main(['--table', str(root / 'out' / 'floor_systematics.csv'), '--arm', 'ld1_cl0',
+                        '--family', 'dE0.2_Emin0_Emaxnone', '--out', str(png)])
+            self.assertGreater(png.stat().st_size, 10000)
+            with self.assertRaises(ValueError):
+                floor.plot_floor_systematics(tables['floor_systematics'], root / 'x.png', 'ld1_cl0', 'nope')
+
+    def test_old_fits_csv_without_floor_columns_falls_back_to_setting_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'truth.csv').write_text("arm,target,run,seed,layout,truth_1\n"
+                                            + "".join(f"a,X,{j},{j},RatesMC 2.2+,{1 + j}\n" for j in range(6)))
+            (root / 'fits.csv').write_text("arm,target,setting,run,status,e_lo,chi2,fit_1\n" + "".join(
+                f"a,X,{s},{j},ok,0,1,{(1 + j) * b}\n" for j in range(6) for s, b in (('dE1', 1.0), ('dE1_sig1e-3', 2.0))))
+            tables = analyse.analyse(root, root / 'out', n_boot=50, seed=0)
+            rows = [dict(zip(tables['floor_systematics'][0], r)) for r in tables['floor_systematics'][1]]
+            got = {(r['target'], r['sigma_floor']): r['fit_vs_ref'] for r in rows}
+            self.assertAlmostEqual(got[('X', 1e-10)], 1.0)
+            self.assertAlmostEqual(got[('X', 1e-3)], 2.0)
+            self.assertTrue(all(np.isnan(r['x0_truth']) and np.isnan(r['frac_at_bound']) for r in rows))
+
+    def test_x0_reader(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'x0.csv'
+            path.write_text("target,x0_0.5,x0self_0.5,x0_1\n14O,1e-4,9e-5,1.7\n18Ne,3e-7,,0\n")
+            x0 = readers.read_x0_rates(path, (0.5, 1.0, 2.0))
+            self.assertEqual(x0['14O'][0.5], 1e-4)
+            self.assertTrue(np.isnan(x0['18Ne'][1.0]) and np.isnan(x0['14O'][2.0]))
+            path.write_text("name,x0_1\n14O,1\n")
+            with self.assertRaises(readers.UnknownLayoutError):
+                readers.read_x0_rates(path, (1.0,))
 
 
 class EndToEndTest(unittest.TestCase):

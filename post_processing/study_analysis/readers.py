@@ -147,15 +147,33 @@ def read_resonance_table(path) -> Optional[Dict[str, np.ndarray]]:
     return {c: df[c].to_numpy() for c in df.columns}
 
 
+def _fit_extras(z) -> Dict:
+    """
+    Fit settings and diagnostics that only newer npz files carry:
+    sigma_floor (exp_sigma_floor, mb; NaN if absent), objective
+    (fit_objective; 'log' for files written before it existed) and
+    n_at_bound (parameters at a bound; NaN if not recorded).
+    """
+    floor = float(z['exp_sigma_floor']) if 'exp_sigma_floor' in z.files else np.nan
+    objective = str(z['fit_objective']) if 'fit_objective' in z.files else 'log'
+    if 'at_lower_bound' in z.files and 'at_upper_bound' in z.files:
+        n_bound = float(np.sum(np.asarray(z['at_lower_bound'], bool) | np.asarray(z['at_upper_bound'], bool)))
+    else:
+        n_bound = np.nan
+    return {'sigma_floor': floor, 'objective': objective, 'n_at_bound': n_bound}
+
+
 def read_fit(path, t9s: Iterable[float]) -> Dict:
     """
     Fitted TALYS rate at each T9 and the lowest fitted energy from a
-    talys_opt npz. Returns {'status', 'fit': {T9: rate}, 'e_lo', 'chi2'};
-    status is 'ok', 'unreadable' (the npz cannot be loaded or lacks a key) or
-    'no_rate' (empty rate table).
+    talys_opt npz. Returns {'status', 'fit': {T9: rate}, 'e_lo', 'chi2',
+    'sigma_floor', 'objective', 'n_at_bound'} (the last three from
+    _fit_extras); status is 'ok', 'unreadable' (the npz cannot be loaded or
+    lacks a key) or 'no_rate' (empty rate table).
     """
     t9s = tuple(t9s)
-    empty = {'fit': {t: np.nan for t in t9s}, 'e_lo': np.nan, 'chi2': np.nan}
+    empty = {'fit': {t: np.nan for t in t9s}, 'e_lo': np.nan, 'chi2': np.nan,
+             'sigma_floor': np.nan, 'objective': '', 'n_at_bound': np.nan}
     try:
         with np.load(path, allow_pickle=False) as z:
             x = np.asarray(z['x_rate'], float)
@@ -166,13 +184,45 @@ def read_fit(path, t9s: Iterable[float]) -> Dict:
             floor = float(z['exp_sigma_floor']) if 'exp_sigma_floor' in z.files else 0.0
             width = float(z['bin_width']) if 'bin_width' in z.files else float(np.median(np.diff(xe)))
             chi2 = float(z['chi2'])
+            extras = _fit_extras(z)
     except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile) as exc:
         return {'status': f'unreadable: {type(exc).__name__}', **empty}
     if x.size == 0:
-        return {'status': 'no_rate', **empty}
+        return {'status': 'no_rate', **empty, **extras}
     if not np.isfinite(hi) or hi <= 0:
         hi = np.inf
     floor = floor if floor > 0 else DATA_FLOOR_MB
     used = np.flatnonzero((ye > floor) & (xe >= lo) & (xe <= hi))
     e_lo = float(xe[used[0]] - width / 2) if used.size else np.nan
-    return {'status': 'ok', 'fit': _at_temperatures(x, y, t9s), 'e_lo': e_lo, 'chi2': chi2}
+    return {'status': 'ok', 'fit': _at_temperatures(x, y, t9s), 'e_lo': e_lo, 'chi2': chi2, **extras}
+
+
+def read_x0_rates(path, t9s: Iterable[float]) -> Dict[str, Dict[float, float]]:
+    """
+    No-fit TALYS baseline rates (TALYS at the \\opt x0, one per target) from a
+    CSV with a 'target' column and one 'x0_<T9>' column per temperature
+    (other columns are ignored). Returns {target: {T9: rate}}; NaN where a
+    temperature has no column. Raises UnknownLayoutError without 'target'.
+    """
+    import csv
+    t9s = tuple(t9s)
+    with open(path, newline='') as fh:
+        rows = list(csv.DictReader(fh))
+    if not rows or 'target' not in rows[0]:
+        raise UnknownLayoutError(f"{path}: expected a 'target' column and x0_<T9> columns.")
+    columns = {}
+    for name in rows[0]:
+        if name.startswith('x0_'):
+            try:
+                columns[float(name[3:])] = name
+            except ValueError:
+                continue
+    out = {}
+    for r in rows:
+        rates = {}
+        for t in t9s:
+            match = [c for tt, c in columns.items() if abs(tt - t) < T9_TOLERANCE]
+            v = float(r[match[0]]) if match and r[match[0]] not in ('', None) else np.nan
+            rates[t] = v if np.isfinite(v) and v > 0 else np.nan
+        out[r['target']] = rates
+    return out
