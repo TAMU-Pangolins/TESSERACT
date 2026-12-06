@@ -156,7 +156,7 @@ class ShareEstimatorTest(unittest.TestCase):
         res = stats.shift_summary(*sparse_shift_scenario(rng, 100, 0.4), n_boot=300, rng=rng)
         self.assertTrue(np.isnan(res['captured_share_median'][0]))
         self.assertAlmostEqual(res['captured_share'][0], 0.4, delta=0.05)
-        self.assertIn('median_share_undefined', analyse.share_flag(res))
+        self.assertIn('median_share_withheld', analyse.share_flag(res))
         # A truth that does not move at all: the truth-shift CI includes 1.
         n = 100
         ts = rng.normal(0.0, 0.05, n)
@@ -196,18 +196,45 @@ class ShareEstimatorTest(unittest.TestCase):
         self.assertLess(lo, 0.25)
         self.assertGreater(hi, 0.25)
 
-    def test_pooled_skill_is_the_median_over_targets(self):
+    def test_pooled_skill_is_the_mean_over_targets_and_inside_its_own_interval(self):
+        # Five targets: three with skill near zero (near-tied), two clearly negative, one of them with
+        # many runs and a large truth spread. A median over targets would sit on one of the near-tied
+        # values and its percentile CI could miss it; the equal-weight mean must not.
         rng = np.random.default_rng(24)
-        # A: large truth spread, fit follows it (skill ~0.96), 150 runs; B: constant fit (skill 0), 50 runs.
-        ln_ta = rng.normal(0, 3.0, 150)
-        ln_tb = rng.normal(0, 0.5, 50)
-        truth = np.exp(np.concatenate([ln_ta, ln_tb]))
-        fit = np.exp(np.concatenate([ln_ta + rng.normal(0, 0.6, 150), np.zeros(50)]))
-        groups = np.array(['A'] * 150 + ['B'] * 50)
-        res = stats.fit_truth_summary(fit, truth, groups=groups, n_boot=200, rng=rng)
-        skill_a = float(stats.skill_score(np.log(fit[:150]), ln_ta))
-        self.assertAlmostEqual(res['skill'][0], (skill_a + 0.0) / 2, delta=1e-9)
-        self.assertGreater(res['skill_runweighted'][0], 0.9)     # A dominates the run-weighted form
+        specs = [('A', 120, 3.0, 0.0), ('B', 60, 1.0, 0.0), ('C', 60, 1.0, 0.0), ('D', 60, 1.0, -0.3), ('E', 60, 1.0, -0.4)]
+        ln_t, ln_f, groups = [], [], []
+        for name, n, spread, skill in specs:
+            t, e = quadruple_design(n // 4, skill, seed=len(groups))
+            t *= spread
+            e *= spread
+            ln_t.append(t + rng.normal(0, 0.001, t.size))
+            ln_f.append(t + e)
+            groups += [name] * t.size
+        ln_t, ln_f, groups = np.concatenate(ln_t), np.concatenate(ln_f), np.array(groups)
+        res = stats.fit_truth_summary(np.exp(ln_f), np.exp(ln_t), groups=groups, n_boot=500, rng=rng)
+        per_target = [float(stats.skill_score(ln_f[groups == g], ln_t[groups == g])) for g in 'ABCDE']
+        est, lo, hi = res['skill']
+        self.assertAlmostEqual(est, float(np.mean(per_target)), delta=1e-12)
+        self.assertNotAlmostEqual(est, float(np.median(per_target)), delta=0.05)
+        self.assertLessEqual(lo, est)
+        self.assertGreaterEqual(hi, est)
+        self.assertAlmostEqual(res['skill_target_min'][0], min(per_target), delta=1e-12)
+        self.assertAlmostEqual(res['skill_target_max'][0], max(per_target), delta=1e-12)
+        self.assertAlmostEqual(res['skill_runweighted'][0], float(stats.skill_score(ln_f, ln_t, groups=groups)))
+
+    def test_median_share_far_from_the_slope_is_flagged(self):
+        # Most runs barely move (ts ~ 0.15) and their fits move a lot, a few move strongly with a
+        # small fit response: the median ratio is large while the slope is small.
+        rng = np.random.default_rng(25)
+        n = 100
+        big = np.arange(n) < 20
+        ln_ts = np.where(big, 2.0, 0.15) + rng.normal(0, 0.01, n)
+        ln_fs = np.where(big, 0.6, 0.4) + rng.normal(0, 0.01, n)
+        ones = np.ones(n)
+        res = stats.shift_summary(ones, np.exp(ln_fs), ones, np.exp(ln_ts), n_boot=300, rng=rng)
+        self.assertGreater(res['captured_share_median'][0], 2.0)
+        self.assertLess(res['captured_share'][0], 0.6)
+        self.assertIn('median_share_disagrees_with_slope', analyse.share_flag(res))
 
 
 class FailureSelectionTest(unittest.TestCase):
@@ -440,7 +467,7 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual(c[('22Mg', setting, 'ld1_cl0')]['flag'], 'complete')
             row = c[('22Mg', setting, 'ld1_cl2')]
             self.assertEqual((row['n_truth'], row['n_completed'], row['n_failed']), (n, n - 1, 1))
-            self.assertIn(row['flag'], ('random_failures:missing_or_crashed', 'selected:missing_or_crashed'))
+            self.assertEqual(row['flag'], 'underpowered:missing_or_crashed')    # 1 failure: KS cannot tell
             self.assertEqual((row['n_failed_no_npz'], row['n_failed_unreadable'], row['n_truth_truncated']), (1, 0, 1))
             self.assertEqual(row['p_ks_dominant_cluster'], 1.0)   # every run is dominant: nothing to separate
 

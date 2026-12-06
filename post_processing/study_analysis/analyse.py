@@ -27,9 +27,10 @@ Outputs (in --out):
   summary.md           completion flags and the headline settings
 
 Definitions are in stats.py and pairing.py. Pooled rows use the --pool
-targets and a bootstrap stratified by target. Shares, shifts, skill and corr
-in pooled rows are the median over targets of the per-target value (each
-target counts once); pooled fit/truth quantiles are over all runs.
+targets and a bootstrap stratified by target. Shares, skill and corr in pooled
+rows are the equal-weight mean over targets of the per-target value (each
+target counts once; shift factors the geometric mean), with the per-target
+min and max alongside; pooled fit/truth quantiles are over all runs.
 
 Usage (from the repository root):
     python -m post_processing.study_analysis.analyse --in DIR --out DIR \\
@@ -53,6 +54,7 @@ CLASS_EDGES = (0.1, 0.5)
 GROUPS = ('all', 'none', 'minor', 'dominant')
 P_SELECTION = 0.05
 MIN_SHARE_RUNS = 5
+MIN_FAILURES_TESTED = 10      # fewer failed runs: KS has no power, label 'underpowered'
 PROPERTIES = ('ln_truth', 'top', 'dominant')
 
 
@@ -190,11 +192,13 @@ def completion_table(study, t9_ref, threshold):
                     flag = 'complete'
                 elif finite_p and min(finite_p) < P_SELECTION / len(finite_p):   # Bonferroni
                     flag = 'selected'
+                elif finite_p and len(failed) < MIN_FAILURES_TESTED:
+                    flag = 'underpowered'
                 elif finite_p:
                     flag = 'random_failures'
                 else:
                     flag = 'untested'
-                if flag in ('selected', 'random_failures', 'untested') and no_npz:
+                if flag in ('selected', 'underpowered', 'random_failures', 'untested') and no_npz:
                     flag += ':missing_or_crashed'    # no npz: not yet run and crashed look the same
                 rows.append([target, setting, arm, n, truth_failed, len(done), len(failed), no_npz, bad_status,
                              orphans, completion] + [p[(k, 'ks')] for k in PROPERTIES]
@@ -235,9 +239,9 @@ def fit_truth_table(study, pool, t9s, n_boot, rng, completion_flags):
                              if targets is not None else [completion_flags.get((label, setting, arm), '')])
                     flag = 'complete' if all(f == 'complete' for f in flags) else '/'.join(sorted(set(flags)))
                     rows.append([label, arm, setting, t, res['n'][0], flag] + _row_values(res, names)
-                                + [res['skill_boot_finite'][0]])
+                                + [res['skill_boot_finite'][0], res['skill_target_min'][0], res['skill_target_max'][0]])
     return (['target', 'arm', 'setting', 'T9', 'n', 'completion_flag'] + _ci_header(names)
-            + ['skill_boot_finite'], rows)
+            + ['skill_boot_finite', 'skill_target_min', 'skill_target_max'], rows)
 
 
 def truth_spread_table(study, t9s, n_boot, rng):
@@ -284,8 +288,14 @@ def share_flag(res) -> str:
         flags.append('few_runs')
     if not (np.isfinite(lo) and np.isfinite(hi)) or lo <= 1.0 <= hi:
         flags.append('truth_shift_ci_includes_1')
-    if not np.isfinite(res['captured_share_median'][0]):
-        flags.append('median_share_undefined')
+    median = res['captured_share_median'][0]
+    slope_lo, slope_hi = res['captured_share'][1:]
+    if not np.isfinite(median):
+        flags.append('median_share_withheld')
+    elif np.isfinite(slope_lo) and np.isfinite(slope_hi):
+        width = slope_hi - slope_lo
+        if not slope_lo - width <= median <= slope_hi + width:
+            flags.append('median_share_disagrees_with_slope')
     return ';'.join(flags)
 
 
@@ -321,10 +331,12 @@ def cluster_effect_table(study, pool, t9s, n_boot, rng, overrides, min_truth_shi
                         seed_bad = sum(paired[tg][1] for tg in tgs)
                         rows.append([label, a0, a2, setting, t, group, res['n'][0], seed_bad, share_flag(res)]
                                     + _row_values(res, names)
+                                    + [res['captured_share_target_min'][0], res['captured_share_target_max'][0]]
                                     + [res['captured_share_boot_finite'][0], res['captured_share_median_boot_finite'][0]]
                                     + [res['n_share_runs'][0]] + [res[f'per_run_share_p{q:g}'][0] for q in stats.PERCENTILES])
     header = (['target', 'arm0', 'arm2', 'setting', 'T9', 'group', 'n_paired', 'n_seed_mismatch', 'share_flag']
-              + _ci_header(names) + ['captured_share_boot_finite', 'captured_share_median_boot_finite']
+              + _ci_header(names) + ['captured_share_target_min', 'captured_share_target_max']
+              + ['captured_share_boot_finite', 'captured_share_median_boot_finite']
               + ['n_share_runs', 'per_run_share_p16', 'per_run_share_p50', 'per_run_share_p84'])
     return header, rows
 
@@ -392,20 +404,26 @@ def _ci(est, lo, hi, pct=False):
     return f"{k * est:.2g} [{k * lo:.2g}, {k * hi:.2g}]" if np.isfinite(lo) else f"{k * est:.2g}"
 
 
+def _range(row, index):
+    lo, hi = row[index['captured_share_target_min']], row[index['captured_share_target_max']]
+    return f"{100 * lo:.0f} to {100 * hi:.0f}" if np.isfinite(lo) else '–'
+
+
 def summary_markdown(completion, fit_truth, cluster, comparisons, headline, t9s, threshold):
     L = ["# Fit-versus-truth study summary", "",
          "Factors with bootstrap 68 % CIs in brackets. Skill = 1 − Var[ln(fit/truth)]/Var[ln truth] "
          "(> 0: the fit tracks the run-to-run truth better than a constant). Captured share = slope of "
          "ln(fit2/fit0) on ln(truth2/truth0) through the origin over paired runs (0 = fit does not move, "
-         "1 = full); the median-ratio share is shown for dominant-cluster runs only. Pooled rows: median "
-         "over targets of the per-target value.", ""]
+         "1 = full); the median-ratio share is shown for dominant-cluster runs only. Pooled rows: equal-weight "
+         "mean over targets of the per-target value, with the range over targets.", ""]
     hc, rc = completion
     ic = {h: k for k, h in enumerate(hc)}
-    flagged = [r for r in rc if r[-1].split(':')[0] in ('selected', 'random_failures', 'untested')]
+    flagged = [r for r in rc if r[-1].split(':')[0] in ('selected', 'underpowered', 'random_failures', 'untested')]
     no_fits = sorted({(r[0], r[2]) for r in rc if r[-1] == 'no_fits'})
     L += [f"## Completion below {threshold:.0%}", "",
           "`selected` = failed runs differ from completed runs in a truth property (KS p < 0.05 divided by "
-          "the number of properties tested): the completed-run statistics are biased. `random_failures` = "
+          "the number of properties tested): the completed-run statistics are biased. `underpowered` = "
+          f"fewer than {MIN_FAILURES_TESTED} failed runs, too few for the test. `random_failures` = "
           "no such evidence. `untested` = no truth property could be compared. `:missing_or_crashed` = some "
           "failed runs have no npz at all; a run not yet done and one that crashed without output cannot "
           "be told apart from the files.", ""]
@@ -434,15 +452,15 @@ def summary_markdown(completion, fit_truth, cluster, comparisons, headline, t9s,
     j = {h: k for k, h in enumerate(hcl)}
     L += ["", "## Cluster effect (truly paired cl0 → cl2), headline settings", "",
           "| target | arms | setting | T9 | group | n | truth × | fit × | captured share % (slope) "
-          "| median-ratio share % | legacy ratio share % | flag |",
-          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+          "| range over targets % | median-ratio share % | legacy ratio share % | flag |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rcl:
         if r[3] in headline and r[4] in t9s and r[5] in ('all', 'dominant'):
             median_share = (_ci(*r[j['captured_share_median']:j['captured_share_median'] + 3], pct=True)
                             if r[5] == 'dominant' else '–')
             L.append(f"| {r[0]} | {r[1]}→{r[2]} | {r[3]} | {r[4]:g} | {r[5]} | {r[6]} | "
                      f"{_ci(*r[j['truth_shift']:j['truth_shift'] + 3])} | {_ci(*r[j['fit_shift']:j['fit_shift'] + 3])} | "
-                     f"{_ci(*r[j['captured_share']:j['captured_share'] + 3], pct=True)} | {median_share} | "
+                     f"{_ci(*r[j['captured_share']:j['captured_share'] + 3], pct=True)} | {_range(r, j)} | {median_share} | "
                      f"{_ci(*r[j['legacy_ratio_share']:j['legacy_ratio_share'] + 3], pct=True)} | "
                      f"{r[j['share_flag']] or '–'} |")
     hcm, rcm = comparisons

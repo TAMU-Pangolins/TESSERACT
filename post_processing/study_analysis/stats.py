@@ -21,10 +21,15 @@ Definitions (n runs; optional ``groups`` = one target label per run):
   truth shift approaches 0). The pre-2026-12 definition
   median[(fit2/fit0)/(truth2/truth0)] is kept only as ``legacy_ratio_share``.
 
-Pooling over targets (``groups`` = target labels): the share and the shift
-statistics are the median over targets of the per-target value, so each target
-counts once whatever its number of runs. Pooled skill and corr are likewise the
-median of the per-target values; ``skill_runweighted``/``corr_runweighted``
+Pooling over targets (``groups`` = target labels): the share, skill and corr
+are the equal-weight mean over targets of the per-target value, so each target
+counts once whatever its number of runs; shift factors are the geometric mean
+(mean of the per-target ln). A median over 4-7 targets jumps between near-tied
+targets under resampling, so its percentile CI can miss the estimate; a
+precision-weighted mean would hand all the weight to a target whose fit never
+moves (14O). The CI is the stratified run bootstrap, conditional on these
+targets; the *_target_min/max columns give the target-to-target spread.
+``skill_runweighted``/``corr_runweighted``
 keep the within-target pooled form (values centred per target, then pooled),
 in which a target weighs by its truth variance times its run count.
 
@@ -133,10 +138,11 @@ def captured_share_median(ln_fit_shift: np.ndarray, ln_truth_shift: np.ndarray, 
         return np.where(ok, num / np.where(ok, den, 1.0), np.nan)
 
 
-def per_group_median(stat: Callable) -> Callable:
+def per_group_mean(stat: Callable) -> Callable:
     """
-    Pooled form of a statistic: the median over groups of the per-group value,
-    so each target counts once. With one group it is the statistic itself.
+    Pooled form of a statistic: the equal-weight mean over groups of the
+    per-group value, so each target counts once. With one group it is the
+    statistic itself.
     """
     def pooled(*arrays, groups=None):
         if groups is None or np.unique(groups).size == 1:
@@ -144,8 +150,18 @@ def per_group_median(stat: Callable) -> Callable:
         values = np.stack([stat(*(a[..., groups == g] for a in arrays)) for g in np.unique(groups)], axis=-1)
         with np.errstate(invalid='ignore'), warnings.catch_warnings():
             warnings.simplefilter('ignore', RuntimeWarning)    # all-NaN slices -> NaN
-            return np.nanmedian(values, axis=-1)
+            return np.nanmean(values, axis=-1)
     return pooled
+
+
+def per_group_range(stat: Callable, arrays, groups) -> Tuple[float, float]:
+    """(min, max) of the per-group values: the target-to-target spread behind a pooled row."""
+    if groups is None or np.unique(groups).size == 1:
+        return np.nan, np.nan
+    values = np.array([float(stat(*(np.asarray(a)[np.asarray(groups) == g] for a in arrays)))
+                       for g in np.unique(groups)])
+    values = values[np.isfinite(values)]
+    return (float(values.min()), float(values.max())) if values.size else (np.nan, np.nan)
 
 
 def legacy_ratio_share(ln_fit_shift: np.ndarray, ln_truth_shift: np.ndarray, groups=None) -> np.ndarray:
@@ -259,20 +275,23 @@ def fit_truth_summary(fit, truth, groups=None, n_boot: int = DEFAULT_N_BOOT,
     paired (fit, truth) rates, each with a stratified bootstrap CI. Runs with
     a missing or non-positive rate on either side are dropped; ``n`` is the
     number used. With several groups the quantiles are over all runs, skill
-    and corr are medians of the per-group values, and skill_runweighted /
-    corr_runweighted are the within-group pooled forms.
+    and corr are means of the per-group values (skill_target_min/max give
+    their spread), and skill_runweighted / corr_runweighted are the
+    within-group pooled forms.
     """
     lf, lt = log_values(fit), log_values(truth)
     keep = finite_mask(lf, lt)
     g = None if groups is None else np.asarray(groups)[keep]
     stats_ = {f'p{q:g}': (lambda f, t, groups, q=q: log_quantile_factor(f - t, q)) for q in PERCENTILES}
     stats_['frac_within_x2'] = lambda f, t, groups: frac_within_factor(f - t, 2.0)
-    stats_['skill'] = per_group_median(skill_score)
-    stats_['corr'] = per_group_median(log_correlation)
+    stats_['skill'] = per_group_mean(skill_score)
+    stats_['corr'] = per_group_mean(log_correlation)
     stats_['skill_runweighted'] = skill_score
     stats_['corr_runweighted'] = log_correlation
     out = bootstrap(stats_, [lf[keep], lt[keep]], groups=g, n_boot=n_boot, rng=rng)
     out['n'] = (int(keep.sum()), np.nan, np.nan)
+    lo, hi = per_group_range(skill_score, [lf[keep], lt[keep]], g)
+    out['skill_target_min'], out['skill_target_max'] = (lo, np.nan, np.nan), (hi, np.nan, np.nan)
     return out
 
 
@@ -284,8 +303,9 @@ def shift_summary(fit0, fit2, truth0, truth2, groups=None, n_boot: int = DEFAULT
     fit shift factors (medians), captured share (slope through the origin),
     captured_share_median (guarded ratio of medians), legacy ratio share and
     fit/truth in both arms, all with a paired stratified bootstrap CI. With
-    several groups every one of these is the median over groups of the
-    per-group value. Also the 16/50/84 % of the per-run log share over all runs
+    several groups shares are the mean over groups of the per-group value and
+    factors the geometric mean; captured_share_target_min/max give the spread
+    of the per-group slopes. Also the 16/50/84 % of the per-run log share over all runs
     whose truth moved by at least ``min_truth_shift`` (no CI; ``n_share_runs``
     gives the count).
     """
@@ -294,16 +314,21 @@ def shift_summary(fit0, fit2, truth0, truth2, groups=None, n_boot: int = DEFAULT
     g = None if groups is None else np.asarray(groups)[keep]
     fs, ts = lf2[keep] - lf0[keep], lt2[keep] - lt0[keep]
     r0, r2 = lf0[keep] - lt0[keep], lf2[keep] - lt2[keep]
-    def exp_median(i):
-        return per_group_median(lambda *a: np.exp(np.median(a[i], axis=-1)))
+    def exp_median(i):     # factor: geometric mean over groups of the per-group median
+        pooled = per_group_mean(lambda *a: np.median(a[i], axis=-1))
+        return lambda *a, groups: np.exp(pooled(*a, groups=groups))
     def share(f):
-        return per_group_median(lambda fs_, ts_, *_: f(fs_, ts_))
+        return per_group_mean(lambda fs_, ts_, *_: f(fs_, ts_))
+    def log_legacy(fs_, ts_):
+        return np.log(legacy_ratio_share(fs_, ts_))
     stats_ = {'truth_shift': exp_median(1), 'fit_shift': exp_median(0),
               'fit_truth_arm0': exp_median(2), 'fit_truth_arm2': exp_median(3),
               'captured_share': share(captured_share_slope),
               'captured_share_median': share(captured_share_median),
-              'legacy_ratio_share': share(legacy_ratio_share)}
+              'legacy_ratio_share': lambda *a, groups: np.exp(share(log_legacy)(*a, groups=groups))}
     out = bootstrap(stats_, [fs, ts, r0, r2], groups=g, n_boot=n_boot, rng=rng)
+    lo, hi = per_group_range(captured_share_slope, [fs, ts], g)
+    out['captured_share_target_min'], out['captured_share_target_max'] = (lo, np.nan, np.nan), (hi, np.nan, np.nan)
     per_run = per_run_log_share(fs, ts, min_truth_shift)
     out['n'] = (int(keep.sum()), np.nan, np.nan)
     out['n_share_runs'] = (int(per_run.size), np.nan, np.nan)

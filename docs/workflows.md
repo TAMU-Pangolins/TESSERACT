@@ -103,12 +103,18 @@ each target, jointly across paired arms).
 | captured share | slope of $\ln(\mathrm{fit}_2/\mathrm{fit}_0)$ on $\ln(\mathrm{truth}_2/\mathrm{truth}_0)$ through the origin, over paired runs; 0 = the fit does not move, 1 = full capture. Runs whose truth does not move carry no weight, so it is stable in the `all` group, where most runs have no cluster contribution |
 | `captured_share_median` | $\mathrm{median}\,\ln(\mathrm{fit}_2/\mathrm{fit}_0) / \mathrm{median}\,\ln(\mathrm{truth}_2/\mathrm{truth}_0)$; NaN unless the median truth shift is at least ×1.1 either way (it blows up as that median nears 1). Quote it for dominant-cluster runs only |
 | `legacy_ratio_share` | median of $(\mathrm{fit}_2/\mathrm{fit}_0)/(\mathrm{truth}_2/\mathrm{truth}_0)$, the old definition, which scores a static fit as 1/truth shift |
-| `share_flag` | `truth_shift_ci_includes_1`, `few_runs` (< 5 paired runs) or `median_share_undefined`: do not quote the share of a flagged row. `*_boot_finite` columns give the fraction of bootstrap replicates in which a statistic was defined |
-| completion flag | `complete` (≥ 95 % of truth runs have a fit), else `selected` if failed and completed runs differ in ln truth, top-component share or the dominant-cluster flag (two-sample KS, p < 0.05 divided by the number of properties tested; Mann–Whitney p is kept as a secondary column), `random_failures` if not, `untested` if nothing could be compared, `no_fits` if no run has a fit. `:missing_or_crashed` is appended when some failed runs have no npz: a run not yet done and a crash without output cannot be told apart from the files (an unreadable npz is counted separately). A truncated RatesMC.out is a failed truth (`n_truth_truncated`), not a run |
+| `share_flag` | `truth_shift_ci_includes_1` or `few_runs` (< 5 paired runs): do not quote the share of the row. `median_share_withheld` (median truth shift < ×1.1) and `median_share_disagrees_with_slope` (median share more than one slope-CI width outside the slope CI) concern the secondary median share only. `*_boot_finite` columns give the fraction of bootstrap replicates in which a statistic was defined |
+| completion flag | `complete` (≥ 95 % of truth runs have a fit), else `selected` if failed and completed runs differ in ln truth, top-component share or the dominant-cluster flag (two-sample KS, p < 0.05 divided by the number of properties tested; Mann–Whitney p is kept as a secondary column), `underpowered` if fewer than 10 runs failed (too few for the test), `random_failures` if not, `untested` if nothing could be compared, `no_fits` if no run has a fit. `:missing_or_crashed` is appended when some failed runs have no npz: a run not yet done and a crash without output cannot be told apart from the files (an unreadable npz is counted separately). A truncated RatesMC.out is a failed truth (`n_truth_truncated`), not a run |
 
-In pooled rows every share, shift, skill and corr is the median over targets of the per-target
-value, so each target counts once whatever its number of runs (a target with many runs, such as
-14O, cannot set the pooled share). `skill_runweighted`/`corr_runweighted` keep the within-target
+In pooled rows every share, skill and corr is the equal-weight mean over targets of the
+per-target value, and every shift factor the geometric mean, so each target counts once whatever
+its number of runs (a target with many runs, such as 14O, cannot set the pooled share). The CI is
+the run bootstrap stratified by target, i.e. conditional on these targets; `*_target_min` and
+`*_target_max` give the spread over targets, which is the honest statement of target-to-target
+variation. Per-target rows remain the primary result. A median over targets is not used (with
+4–7 targets its percentile CI can miss the estimate), nor a precision-weighted mean (a target
+whose fit never moves, like 14O, would take all the weight).
+`skill_runweighted`/`corr_runweighted` keep the within-target
 pooled form (values centred per target, then pooled), in which a target weighs by its truth
 variance times its run count. Pooled fit/truth quantiles are over all runs.
 
