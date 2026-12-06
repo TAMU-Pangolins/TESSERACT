@@ -58,6 +58,7 @@ from extract_resonance_data import load_reaction_params
 from nucres.physics import wigner_limit_eV
 from nucres.reaction_names import file_stem
 from nucres.ratesmc_output import count_valid_rate_rows
+from common.provenance import provenance_record
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -189,8 +190,8 @@ def _load_consolidated_meta(path: Path, reaction: str) -> dict:
     }
 
 
-def _merge_stage_data(reaction: str, output_dir: str, section: str,
-                       run_key, common: dict, run: dict) -> None:
+def _update_consolidated_meta(reaction: str, output_dir: str, update) -> None:
+    """Apply update(meta) to <reaction>_meta.json under its flock."""
     consolidated_path = _consolidated_meta_path(reaction, output_dir)
     consolidated_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = consolidated_path.with_suffix(".json.lock")
@@ -198,13 +199,56 @@ def _merge_stage_data(reaction: str, output_dir: str, section: str,
         fcntl.flock(lock_fh, fcntl.LOCK_EX)
         try:
             meta = _load_consolidated_meta(consolidated_path, reaction)
-            meta.setdefault(section, {"common": {}, "runs": {}})
-            meta[section]["common"] = common
-            meta[section]["runs"][str(run_key)] = run
+            update(meta)
             with open(consolidated_path, "w", encoding="utf-8") as fh:
                 json.dump(meta, fh, indent=2, sort_keys=True, default=str)
         finally:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def _merge_stage_data(reaction: str, output_dir: str, section: str,
+                       run_key, common: dict, run: dict) -> None:
+    def update(meta):
+        meta.setdefault(section, {"common": {}, "runs": {}})
+        meta[section]["common"] = common
+        meta[section]["runs"][str(run_key)] = run
+    _update_consolidated_meta(reaction, output_dir, update)
+
+
+# Provenance: meta["provenance"]["runs"][j][step] records the commit (with a
+# dirty flag), package versions, host, time and the sha256 of the resolved
+# configuration for every step that ran for run j; the configurations
+# themselves are stored once each under meta["provenance"]["configs"][sha256].
+# Keyed by step so a later [talys]-only rerun does not hide which code
+# produced the ladders.
+def _resolved_config(raw: dict, input_path: str, python_exec: str) -> dict:
+    return {"input_file": str(Path(input_path).resolve()),
+            "python_exec": python_exec,
+            "sections": {k: v for k, v in raw.items() if not (k == "_global" and not v)}}
+
+
+def _record_provenance(reaction: str, output_dir: str, run_keys, steps,
+                       record: dict, config: dict) -> None:
+    def update(meta):
+        prov = meta.setdefault("provenance", {"configs": {}, "runs": {}})
+        prov["configs"][record["config_sha256"]] = config
+        for j in run_keys:
+            run = prov["runs"].setdefault(str(j), {})
+            for step in steps:
+                run[step] = record
+    _update_consolidated_meta(reaction, output_dir, update)
+
+
+def _code_provenance(raw: dict, input_path: str, python_exec: str):
+    """(record, resolved config) for this invocation; exits if [basics] require_clean_code is set and unmet."""
+    config = _resolved_config(raw, input_path, python_exec)
+    record = provenance_record(_SCRIPT_DIR, config)
+    if _bool(raw.get("basics", {}).get("require_clean_code"), False) and (
+            record["commit"] == "unknown" or record["dirty"] is not False):
+        sys.exit(f"[basics] require_clean_code = true, but the code in {_SCRIPT_DIR} is "
+                 f"commit {record['commit']} (dirty = {record['dirty']}). Commit your changes, "
+                 "or deploy with scripts/deploy_commit.sh.")
+    return record, config
 
 
 def _merge_stage_run_meta(reaction: str, output_dir: str, section: str,
@@ -886,6 +930,10 @@ def main():
         print("No pipeline sections found — nothing to run.")
         return
 
+    provenance, resolved_config = _code_provenance(raw, args.input, _PYTHON)
+    print(f"  Code      : commit {provenance['commit']} ({provenance['commit_source']}, "
+          f"dirty = {provenance['dirty']})")
+
     # ── Step 1: [resonance] ───────────────────────────────────────────────────
     if has_resonance:
         _banner("resonance", "start")
@@ -894,6 +942,11 @@ def main():
     elif has_ratesmc or has_integration or has_talys:
         _check_resonance_outputs(reaction, output_dir, runs,
                                  next_step='integration', run_idx=run_idx)
+
+    # The reaction directory exists now (made or checked above).
+    _record_provenance(reaction, output_dir,
+                       range(runs) if run_idx is None else [run_idx],
+                       active, provenance, resolved_config)
 
     # ── Step 1b: [ratesmc] (optional) ─────────────────────────────────────────
     # Nothing downstream reads RatesMC's output, so by default it runs in a

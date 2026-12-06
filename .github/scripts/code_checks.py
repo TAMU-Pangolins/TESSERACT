@@ -29,6 +29,9 @@ TARGETED_TESTS = {
     'download_data.py': ('test_data.py',),
     'scripts/plot_talys_param_grid.py': ('test_talys_statistics.py', 'test_analysis_selection.py'),
     'scripts/plot_rate_ratio_wide.py': ('test_talys_statistics.py',),
+    'scripts/deploy_commit.sh': ('test_provenance.py',),
+    **{f'post_processing/study_analysis/{name}.py': ('test_study_analysis.py', 'test_check_pairing.py')
+       for name in ('__init__', 'stats', 'pairing', 'readers', 'extract', 'analyse', 'check_pairing')},
 }
 SHARED_FILES = {'pyproject.toml', 'uv.lock', '.github/workflows/tests.yml', 'tesseract.py'}
 SHARED_DIRECTORIES = ('common/', 'nucres/', '.github/scripts/')

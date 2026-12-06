@@ -1,0 +1,324 @@
+"""Verify the fit-versus-truth study analysis by injection-recovery and on real file layouts."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+from post_processing.study_analysis import analyse, extract, pairing, readers, stats
+
+FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'study_analysis'
+NO_PAUSE = extract._Pacer(every=0)
+
+
+def quadruple_design(n_quads, skill, seed=0):
+    """
+    Noise-free ln truth deviations t and fit errors e (mean 0) with
+    Var(e)/Var(t) = 1 - skill exactly, e symmetric (median 0) and orthogonal
+    to t: built from quadruples t = (a, -a, a, -a), e = (c, c, -c, -c).
+    Then skill = 1 - Var(e)/Var(t) and corr(ln fit, ln truth) = 1/sqrt(2 - skill).
+    """
+    rng = np.random.default_rng(seed)
+    a = rng.uniform(0.2, 2.0, n_quads)
+    c = rng.uniform(0.2, 2.0, n_quads)
+    t = np.column_stack([a, -a, a, -a]).ravel()
+    e = np.column_stack([c, c, -c, -c]).ravel()
+    e *= np.sqrt((1.0 - skill) * np.sum(t * t) / np.sum(e * e))
+    return t, e
+
+
+class InjectionRecoveryTest(unittest.TestCase):
+    def test_noise_free_bias_skill_and_correlation_are_recovered(self):
+        for bias, skill in ((1.0, 1.0), (0.7, 0.4), (1.8, 0.0), (1.3, -0.5)):
+            with self.subTest(bias=bias, skill=skill):
+                t, e = quadruple_design(25, skill)
+                truth = np.exp(-3.0 + t)
+                fit = bias * truth * np.exp(e)
+                res = stats.fit_truth_summary(fit, truth, n_boot=200, rng=np.random.default_rng(1))
+                self.assertAlmostEqual(res['p50'][0], bias, delta=1e-6)
+                self.assertAlmostEqual(res['skill'][0], skill, delta=1e-6)
+                self.assertAlmostEqual(res['corr'][0], 1.0 / np.sqrt(2.0 - skill), delta=1e-6)
+                self.assertEqual(res['n'][0], 100)
+                lo, hi = res['p50'][1:]
+                self.assertLessEqual(lo, res['p50'][0] + 1e-12)
+                self.assertGreaterEqual(hi, res['p50'][0] - 1e-12)
+
+    def test_a_constant_fit_has_zero_skill_and_no_correlation(self):
+        truth = np.exp(np.random.default_rng(2).normal(0, 1.5, 80))
+        res = stats.fit_truth_summary(np.full(80, 3.0), truth, n_boot=50, rng=np.random.default_rng(0))
+        self.assertAlmostEqual(res['skill'][0], 0.0, delta=1e-12)
+        self.assertTrue(np.isnan(res['corr'][0]))
+
+    def test_noise_free_captured_share_is_recovered_and_a_static_fit_scores_zero(self):
+        rng = np.random.default_rng(3)
+        truth0 = np.exp(rng.normal(0, 1, 60))
+        shift = np.exp(rng.uniform(0.3, 2.5, 60))           # truth2/truth0 per run
+        fit0 = np.exp(rng.normal(0, 1, 60))
+        for share in (0.0, 0.35, 1.0, 1.4):
+            with self.subTest(share=share):
+                res = stats.shift_summary(fit0, fit0 * shift ** share, truth0, truth0 * shift,
+                                          n_boot=100, rng=np.random.default_rng(0))
+                self.assertAlmostEqual(res['captured_share'][0], share, delta=1e-6)
+                self.assertAlmostEqual(res['truth_shift'][0], float(np.exp(np.median(np.log(shift)))), delta=1e-9)
+                self.assertAlmostEqual(res['per_run_share_p50'][0], share, delta=1e-6)
+        static = stats.shift_summary(fit0, fit0, truth0, truth0 * shift, n_boot=0)
+        self.assertEqual(static['captured_share'][0], 0.0)
+        # The legacy ratio definition calls the same static fit a non-zero share.
+        self.assertAlmostEqual(static['legacy_ratio_share'][0], float(np.exp(np.median(-np.log(shift)))), delta=1e-9)
+        self.assertGreater(static['legacy_ratio_share'][0], 0.05)
+
+    def test_noisy_bias_share_and_skill_lie_within_their_bootstrap_intervals(self):
+        rng = np.random.default_rng(4)
+        n, bias, sigma_t, sigma_e = 400, 1.25, 1.0, 0.6
+        ln_t = rng.normal(0.0, sigma_t, n)
+        truth, fit = np.exp(ln_t), bias * np.exp(ln_t + rng.normal(0, sigma_e, n))
+        res = stats.fit_truth_summary(fit, truth, n_boot=1000, rng=np.random.default_rng(5))
+        for name, true in (('p50', bias), ('skill', 1 - sigma_e ** 2 / sigma_t ** 2)):
+            est, lo, hi = res[name]
+            half = (hi - lo) / 2
+            self.assertLess(abs(est - true), 3 * half, name)
+            self.assertGreater(half, 0, name)
+        shift = np.exp(rng.uniform(0.5, 2.0, n))
+        fit2 = fit * shift ** 0.5 * np.exp(rng.normal(0, 0.2, n))
+        share = stats.shift_summary(fit, fit2, truth, truth * shift, n_boot=1000, rng=np.random.default_rng(6))
+        est, lo, hi = share['captured_share']
+        self.assertLess(abs(est - 0.5), 3 * (hi - lo) / 2)
+
+    def test_bootstrap_68_percent_interval_covers_about_68_percent(self):
+        rng = np.random.default_rng(7)
+        hits, reps = 0, 300
+        for _ in range(reps):
+            ln_ratio = rng.normal(np.log(1.5), 0.8, 60)
+            res = stats.bootstrap({'m': lambda x, groups: stats.log_quantile_factor(x, 50)},
+                                  [ln_ratio], n_boot=300, rng=rng)
+            hits += res['m'][1] <= 1.5 <= res['m'][2]
+        self.assertGreater(hits / reps, 0.56)
+        self.assertLess(hits / reps, 0.80)
+
+    def test_pooled_skill_is_within_target(self):
+        # Fits that only know each target's mean: zero skill within targets,
+        # although pooling the raw values would credit the between-target spread.
+        rng = np.random.default_rng(8)
+        groups = np.repeat(['A', 'B'], 50)
+        ln_t = np.where(groups == 'A', -10.0, 5.0) + rng.normal(0, 1, 100)
+        ln_f = np.where(groups == 'A', -10.0, 5.0) + 0.0 * ln_t
+        self.assertAlmostEqual(float(stats.skill_score(ln_f, ln_t, groups=groups)), 0.0, delta=1e-12)
+        self.assertGreater(float(stats.skill_score(ln_f, ln_t)), 0.9)
+        idx = stats.stratified_indices(groups, 20, rng)
+        self.assertTrue(np.all(groups[idx] == groups[None, :]))
+
+    def test_unpaired_ratio_of_medians(self):
+        rng = np.random.default_rng(9)
+        a = np.log(4.0) + np.array([-1.0, 0.0, 1.0, -2.0, 2.0])
+        b = np.log(2.0) + np.array([-0.5, 0.0, 0.5])
+        est, lo, hi = stats.ratio_of_medians(a, b, n_boot=500, rng=rng)
+        self.assertAlmostEqual(est, 2.0, delta=1e-12)
+        self.assertLess(lo, 2.0)
+        self.assertGreater(hi, 2.0)
+        self.assertTrue(np.isnan(stats.ratio_of_medians([], b)[0]))
+
+
+class FailureSelectionTest(unittest.TestCase):
+    def test_failures_selected_on_the_truth_are_detected(self):
+        rng = np.random.default_rng(10)
+        ln_truth = rng.normal(0, 1, 100)
+        order = np.argsort(ln_truth)
+        self.assertLess(stats.failure_vs_physics(ln_truth[order[:80]], ln_truth[order[80:]]), 1e-4)
+        random_fail = rng.permutation(100)
+        self.assertGreater(stats.failure_vs_physics(ln_truth[random_fail[:80]], ln_truth[random_fail[80:]]), 0.05)
+
+    def test_degenerate_inputs(self):
+        self.assertTrue(np.isnan(stats.failure_vs_physics([1.0, 2.0], [])))
+        self.assertEqual(stats.failure_vs_physics([1.0, 1.0], [1.0]), 1.0)
+
+
+class PairingRuleTest(unittest.TestCase):
+    def test_only_arms_on_the_same_ladder_are_paired(self):
+        self.assertEqual(pairing.ladder_group('ld1_cl0'), 'ld1')
+        self.assertEqual(pairing.ladder_group('emp_ld2_cl2'), 'ld2')
+        self.assertEqual(pairing.ladder_group('ref_cl2'), 'ref')
+        self.assertTrue(pairing.truly_paired('ld1_cl0', 'ld1_cl2'))
+        self.assertTrue(pairing.truly_paired('sf_ld1_cl0', 'emp_ld1_cl0'))
+        self.assertTrue(pairing.truly_paired('ref_cl0', 'ref_cl2'))
+        self.assertFalse(pairing.truly_paired('ld1_cl0', 'ld2_cl0'))
+        self.assertFalse(pairing.truly_paired('ld1_cl0', 'ref_cl0'))
+        self.assertFalse(pairing.truly_paired('emp_ld1_cl0', 'emp_ld2_cl0'))
+        self.assertFalse(pairing.truly_paired('ld1_cl0', 'ld1_cl0'))
+        self.assertEqual(pairing.pairing_label('ld2_cl2', 'ld1_cl2'), 'unpaired')
+
+    def test_names_without_one_ladder_token_fail_loudly_unless_overridden(self):
+        for name in ('cl0', 'ld1_ld2_cl0', 'study_main'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                pairing.ladder_group(name)
+        overrides = pairing.parse_overrides(['study_main=ld1'])
+        self.assertTrue(pairing.truly_paired('study_main', 'ld1_cl2', overrides))
+        with self.assertRaises(ValueError):
+            pairing.parse_overrides(['nogroup'])
+        self.assertEqual(pairing.cluster_setting('emp_ld1_cl2'), 'cl2')
+
+
+RATESMC_211 = """22Mg(a,p)25Al
+Samples = 1
+ T9     RRate_low       Classical Rate  Median Rate     Mean Rate       RRate_high      Log-Normal mu      Log-Normal sigma A-D Statistic
+ 0.5000   1.000e-10       9.000e-10       2.000e-10       0.000e+00       3.000e-10       0.0000e+00        0.0000e+00       0.000e+00
+ 1.0000   1.000e-06       9.000e-06       2.000e-06       0.000e+00       3.000e-06       0.0000e+00        0.0000e+00       0.000e+00
+"""
+
+
+class ReaderTest(unittest.TestCase):
+    def test_real_ratesmc_230_output_is_read_by_header(self):
+        layout, rates = readers.read_truth_rates(FIXTURES / 'RatesMC_2.3.0.out', (0.001, 0.5, 1.0, 3.0, 0.25))
+        self.assertEqual(layout, 'RatesMC 2.2+')
+        self.assertEqual(rates[1.0], 8.498e-04)
+        self.assertEqual(rates[3.0], 1.369e+03)
+        self.assertTrue(np.isnan(rates[0.001]))    # zero rate
+        self.assertTrue(np.isnan(rates[0.25]))     # not on the grid
+
+    def test_211_layout_reads_the_median_not_the_classical_rate(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'RatesMC.out'
+            path.write_text(RATESMC_211)
+            layout, rates = readers.read_truth_rates(path, (0.5, 1.0))
+        self.assertEqual(layout, 'RatesMC 2.11')
+        self.assertEqual(rates, {0.5: 2e-10, 1.0: 2e-06})
+
+    def test_unknown_layouts_fail_loudly(self):
+        bad = {'renamed column': " T9  RRate_low  Mid Rate  RRate_high  f.u.\n 1.0 1e-6 2e-6 3e-6 1.0\n",
+               'extra column': " T9  RRate_low  Median Rate  RRate_high  f.u.  Mean Rate\n 1.0 1 2 3 1 2\n",
+               'no header': " 1.0 1e-6 2e-6 3e-6 1.0\n"}
+        with tempfile.TemporaryDirectory() as d:
+            for label, text in bad.items():
+                with self.subTest(label=label), self.assertRaises(ValueError):
+                    path = Path(d) / 'RatesMC.out'
+                    path.write_text('22Mg(a,p)25Al\n' + text)
+                    readers.read_truth_rates(path, (1.0,))
+            self.assertIsNone(readers.read_truth_rates(Path(d) / 'missing.out', (1.0,)))
+
+    def test_contribution_shares_and_resonance_table(self):
+        top = readers.read_top_fractions(FIXTURES / 'RatesMC.cont.top', (0.5, 1.0, 2.0))
+        self.assertEqual(top[0.5]['Res11'], 0.483)
+        self.assertEqual(readers.top_share(top[1.0]), 0.3349)
+        self.assertTrue(np.isnan(readers.top_share(top[2.0])))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'RatesMC.cont.top'
+            path.write_text('0.5 Res1 0.2\n')
+            with self.assertRaises(readers.UnknownLayoutError):
+                readers.read_top_fractions(path, (0.5,))
+        table = readers.read_resonance_table(FIXTURES / '22Mg(a,p)25Al_cl0.in')
+        np.testing.assert_array_equal(table['Ecm'], [128.640, 367.826, 369.124, 419.885, 540.237, 557.547])
+        np.testing.assert_array_equal(table['Jr'], [3, 4, 1, 0, 0, 3])
+
+    def test_fit_npz_rates_lowest_energy_and_unreadable_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'fit.npz'
+            x_exp = np.arange(0.1, 3.0, 0.2)
+            np.savez(path, x_rate=np.array([0.5, 1.0, 2.0]), y_best_rate=np.array([1e-9, 0.0, 10.0]),
+                     x_exp=x_exp, y_exp=np.where(x_exp > 1.0, 1.0, 1e-12), e_fit_min=0.0, e_fit_max=np.inf,
+                     exp_sigma_floor=0.0, bin_width=0.2, chi2=12.5)
+            fit = readers.read_fit(path, (0.5, 1.0, 2.0, 3.0))
+            self.assertEqual(fit['status'], 'ok')
+            self.assertEqual(fit['fit'][0.5], 1e-9)
+            self.assertTrue(np.isnan(fit['fit'][1.0]) and np.isnan(fit['fit'][3.0]))
+            self.assertAlmostEqual(fit['e_lo'], 1.1 - 0.1)
+            broken = Path(d) / 'broken.npz'
+            broken.write_bytes(b'not a zip')
+            self.assertTrue(readers.read_fit(broken, (1.0,))['status'].startswith('unreadable'))
+
+
+def _ratesmc_out(rates):
+    lines = ["22Mg(a,p)25Al", "Calculated with RatesMC 2.3.0 (git hash:test)", "Samples = 1",
+             " T9      RRate_low       Median Rate     RRate_high     f.u."]
+    lines += [f" {t:.3f}   {r:.6e}   {r:.6e}   {r:.6e}   1.000e+00" for t, r in sorted(rates.items())]
+    return "\n".join(lines) + "\n"
+
+
+def _write_run(study, tag, rx, j, rates, top, fit, settings, ladder):
+    run = study / tag / 'resonances' / rx / f'RUN_{j}'
+    run.mkdir(parents=True, exist_ok=True)
+    (run / 'RatesMC.out').write_text(_ratesmc_out(rates))
+    (run / 'RatesMC.cont.top').write_text("# from RatesMC.cont\n# T9 component fraction\n"
+                                          + "".join(f"{t:g} {c} {f}\n" for t, cf in top.items() for c, f in cf.items()))
+    rows = "".join(f"{e:8.3f} 0.1 0 0 {jr} 1e-3 1e-6 {jr} 1e3 1 0 0 0 0 0 1 0\n" for e, jr in ladder)
+    (run / f'{rx}.in').write_text("x\n****\nResonant Contribution\nnote\n"
+                                  "Ecm DEcm wg Dwg Jr G1 DG1 L1 G2 DG2 L2 G3 DG3 L3 Exf Int Corr/Frac\n"
+                                  + rows + "****\nUpper Limits of Resonances\n")
+    for setting in settings:
+        if fit is None:
+            continue
+        out = study / tag / 'talys_opt' / setting / f'RUN_{j}'
+        out.mkdir(parents=True, exist_ok=True)
+        np.savez(out / f'talys_results_run{j}.npz', x_rate=np.array(sorted(fit)), y_best_rate=np.array(
+            [fit[t] for t in sorted(fit)]), x_exp=np.array([1.0, 1.2]), y_exp=np.array([1.0, 1.0]),
+            e_fit_min=0.0, e_fit_max=np.inf, exp_sigma_floor=0.0, bin_width=0.2, chi2=1.0)
+
+
+class EndToEndTest(unittest.TestCase):
+    """extract -> analyse on synthetic cl0/cl2 study trees with a known captured share."""
+
+    def test_extract_and_analyse_recover_the_injected_cluster_effect(self):
+        tag, rx, setting, t9s = '22Mg_ap_25Al', '22Mg(a,p)25Al', 'dE0.2_Emin0_Emaxnone', (0.5, 1.0)
+        rng = np.random.default_rng(11)
+        n = 12
+        truth0 = np.exp(rng.normal(-5, 1, n))
+        shift = np.exp(rng.uniform(0.5, 2.0, n))
+        fit0 = truth0 * np.exp(rng.normal(0, 0.3, n))
+        share = 0.4
+        ladder = [(400.0, 0), (650.5, 2)]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            arms = {'ld1_cl0': root / 'cl0', 'ld1_cl2': root / 'cl2', 'ld2_cl0': root / 'ld2'}
+            for arm, study in arms.items():
+                runs = {}
+                for j in range(n):
+                    cl2 = arm == 'ld1_cl2'
+                    scale = shift[j] if cl2 else 1.0
+                    rates = {t: truth0[j] * scale * (10 if t == 1.0 else 1) for t in t9s}
+                    fit = {t: fit0[j] * (shift[j] ** share if cl2 else 1.0) * (10 if t == 1.0 else 1) for t in t9s}
+                    if cl2 and j == n - 1:
+                        fit = None    # one failed fit in the cluster arm
+                    top = {t: {'Res2': 0.9 if cl2 else 0.3, 'Res1': 0.1} for t in t9s}
+                    _write_run(study, tag, rx, j, rates, top, fit, [setting], ladder)
+                    states = [{'E_MeV': 0.6505, 'J': 2, 'l': 2, 'theta2': 0.5, 'theta2_before': 0.05}] if cl2 else []
+                    runs[str(j)] = {'seed': 300000 + j + (7 if arm == 'ld2_cl0' else 0),
+                                    'cluster_states': {'states': states}}
+                meta = study / tag / 'resonances' / rx / f'{rx}_meta.json'
+                meta.write_text(json.dumps({'resonance': {'runs': runs}}))
+            csv_dir, out_dir = root / 'csv', root / 'out'
+            extract.extract({k: str(v) for k, v in arms.items()}, [('22Mg', tag, rx)], csv_dir, runs=n,
+                            t9s=t9s, pace=NO_PAUSE, log=lambda *a, **k: None)
+            tables = analyse.analyse(csv_dir, out_dir, n_boot=100, seed=0, t9_ref=1.0, headline=[setting])
+            self.assertTrue((out_dir / 'summary.md').exists())
+
+            header, rows = tables['completion']
+            c = {(r[0], r[1], r[2]): dict(zip(header, r)) for r in rows}
+            self.assertEqual(c[('22Mg', setting, 'ld1_cl0')]['flag'], 'complete')
+            row = c[('22Mg', setting, 'ld1_cl2')]
+            self.assertEqual((row['n_truth'], row['n_completed'], row['n_failed']), (n, n - 1, 1))
+            self.assertIn(row['flag'], ('random_failures', 'selected'))
+            self.assertEqual(row['p_dominant_cluster'], 1.0)   # every run is dominant: nothing to separate
+
+            header, rows = tables['cluster_effect']
+            sel = [dict(zip(header, r)) for r in rows if r[0] == '22Mg' and r[4] == 1.0 and r[5] in ('all', 'dominant')]
+            self.assertEqual({r['group'] for r in sel}, {'all', 'dominant'})
+            for r in sel:
+                self.assertEqual((r['arm0'], r['arm2'], r['n_paired']), ('ld1_cl0', 'ld1_cl2', n - 1))
+                self.assertAlmostEqual(r['captured_share'], share, delta=1e-4)   # CSV rounding: 6 digits
+                self.assertAlmostEqual(r['truth_shift'], float(np.exp(np.median(np.log(shift[:n - 1])))), delta=1e-4 * r['truth_shift'])
+
+            header, rows = tables['arm_comparisons']
+            labels = {(r[4], r[5]): r[6] for r in rows}
+            self.assertEqual(labels[('ld1_cl0', 'ld2_cl0')], 'unpaired')
+            truth_rows = [dict(zip(header, r)) for r in rows
+                          if r[1] == 'truth' and r[3] == 0.5 and (r[4], r[5]) == ('ld1_cl0', 'ld2_cl0')]
+            self.assertAlmostEqual(truth_rows[0]['ratio'], 1.0, delta=1e-5)
+
+            header, rows = tables['fit_truth']
+            ft = {(r[0], r[1], r[3]): dict(zip(header, r)) for r in rows if r[2] == setting}
+            self.assertEqual(ft[('22Mg', 'ld1_cl2', 1.0)]['n'], n - 1)
+            self.assertEqual(ft[('pooled:22Mg', 'ld1_cl0', 1.0)]['n'], n)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,131 @@
+"""Verify run provenance: git and COMMIT-file commit lookup, the deploy script and run metadata."""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from common import provenance
+
+REPO = Path(__file__).resolve().parent.parent
+DEPLOY = REPO / 'scripts' / 'deploy_commit.sh'
+
+
+class CommitLookupTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.repo = self.root / 'repo'
+        (self.repo / 'scripts').mkdir(parents=True)
+        shutil.copy(DEPLOY, self.repo / 'scripts' / 'deploy_commit.sh')
+        (self.repo / 'tesseract.py').write_text('# driver\n')
+        self._git('init', '-q')
+        self._git('add', '.')
+        self._git('-c', 'user.name=Provenance test', '-c', 'user.email=test@example.invalid',
+                  'commit', '-q', '-m', 'Fixture commit')
+        self.head = self._git('rev-parse', 'HEAD')
+
+    def _git(self, *args):
+        return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True).strip()
+
+    def _deploy(self, dest, *rev):
+        return subprocess.run(['bash', str(self.repo / 'scripts' / 'deploy_commit.sh'), str(dest), *rev],
+                              capture_output=True, text=True)
+
+    def test_git_checkout_reports_head_and_tracked_changes_only(self):
+        self.assertEqual(provenance.code_commit(self.repo),
+                         {'commit': self.head, 'dirty': False, 'commit_source': 'git'})
+        (self.repo / 'notes.txt').write_text('untracked\n')
+        self.assertFalse(provenance.code_commit(self.repo)['dirty'])
+        (self.repo / 'tesseract.py').write_text('# edited\n')
+        self.assertTrue(provenance.code_commit(self.repo)['dirty'])
+
+    def test_deployed_copy_has_the_commit_file_and_no_git(self):
+        dest = self.root / 'code_x'
+        result = self._deploy(dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((dest / 'tesseract.py').is_file())
+        self.assertFalse((dest / '.git').exists())
+        self.assertEqual((dest / 'COMMIT').read_text().splitlines()[0], self.head)
+        self.assertEqual(provenance.code_commit(dest),
+                         {'commit': self.head, 'dirty': False, 'commit_source': 'COMMIT file'})
+
+    def test_a_copy_inside_another_repository_does_not_report_that_repository(self):
+        dest = self.repo / 'deployments' / 'code_y'
+        (self.repo / 'tesseract.py').write_text('# uncommitted\n')
+        result = self._deploy(dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('NOT deployed', result.stderr)
+        self.assertEqual((dest / 'tesseract.py').read_text(), '# driver\n')
+        self.assertEqual(provenance.code_commit(dest)['commit_source'], 'COMMIT file')
+        (dest / 'COMMIT').unlink()
+        self.assertEqual(provenance.code_commit(dest),
+                         {'commit': 'unknown', 'dirty': None, 'commit_source': 'unknown'})
+
+    def test_deploy_refuses_a_non_empty_destination_and_an_unknown_revision(self):
+        dest = self.root / 'busy'
+        dest.mkdir()
+        (dest / 'file').write_text('x')
+        self.assertEqual(self._deploy(dest).returncode, 1)
+        self.assertEqual(self._deploy(self.root / 'new', 'no-such-rev').returncode, 1)
+        self.assertFalse((self.root / 'new').exists())
+
+
+class RecordTest(unittest.TestCase):
+    def test_record_contents_and_order_independent_config_digest(self):
+        config = {'sections': {'basics': {'reaction': 'x', 'E_min_mev': '0.1'}}}
+        record = provenance.provenance_record(REPO, config)
+        for key in ('commit', 'dirty', 'commit_source', 'host', 'utc', 'config_sha256'):
+            self.assertIn(key, record)
+        for package in ('python', 'numpy', 'scipy'):
+            self.assertRegex(record['versions'][package], r'^\d+\.\d+')
+        reordered = {'sections': {'basics': {'E_min_mev': '0.1', 'reaction': 'x'}}}
+        self.assertEqual(provenance.config_digest(reordered), record['config_sha256'])
+        self.assertNotEqual(provenance.config_digest({'sections': {}}), record['config_sha256'])
+
+
+class PipelineMetadataTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.out = Path(self.temporary.name) / 'outputs'
+
+    def test_every_run_and_step_records_provenance_next_to_the_stage_metadata(self):
+        import tesseract
+
+        raw = {'_global': {}, 'basics': {'reaction': 'R'}, 'talys': {'_opt_lines': ['a 1']}}
+        record, config = tesseract._code_provenance(raw, 'tesseract.in', '/usr/bin/python3')
+        self.assertNotIn('_global', config['sections'])
+        self.assertEqual(config['sections']['talys']['_opt_lines'], ['a 1'])
+        tesseract._record_provenance('R', str(self.out), range(2), ['resonance', 'talys'], record, config)
+        tesseract._merge_stage_data('R', str(self.out), 'resonance', 0, {'c': 1}, {'seed': 5})
+        later = dict(record, commit='0' * 40, config_sha256='f' * 64)
+        tesseract._record_provenance('R', str(self.out), [1], ['talys'], later, {'other': True})
+        meta = json.loads((self.out / 'R' / 'R_meta.json').read_text())
+        self.assertEqual(meta['resonance']['runs']['0'], {'seed': 5})
+        prov = meta['provenance']
+        self.assertEqual(prov['configs'][record['config_sha256']], config)
+        self.assertEqual(prov['configs']['f' * 64], {'other': True})
+        self.assertEqual(prov['runs']['0']['talys']['commit'], record['commit'])
+        self.assertEqual(prov['runs']['1']['resonance']['commit'], record['commit'])
+        self.assertEqual(prov['runs']['1']['talys']['commit'], '0' * 40)
+
+    def test_require_clean_code_refuses_unknown_or_dirty_code(self):
+        import tesseract
+
+        raw = {'basics': {'reaction': 'R', 'require_clean_code': 'true'}}
+        with tempfile.TemporaryDirectory() as bare:
+            with patch.object(tesseract, '_SCRIPT_DIR', Path(bare)), self.assertRaises(SystemExit):
+                tesseract._code_provenance(raw, 'tesseract.in', 'python')
+            (Path(bare) / 'COMMIT').write_text('abc123\n')
+            with patch.object(tesseract, '_SCRIPT_DIR', Path(bare)):
+                record, _ = tesseract._code_provenance(raw, 'tesseract.in', 'python')
+        self.assertEqual((record['commit'], record['dirty']), ('abc123', False))
+
+
+if __name__ == '__main__':
+    unittest.main()

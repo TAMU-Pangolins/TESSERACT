@@ -1,0 +1,152 @@
+"""
+Header-based readers for the files a fit-versus-truth study produces.
+
+Every reader locates columns by their header names and raises on a layout
+it does not recognise, instead of reading whatever sits in a column position
+(a 2.11 RatesMC.out has "Classical Rate" where a 2.3 file has the median).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import zipfile
+from pathlib import Path
+from typing import Dict, Iterable, Optional, Tuple
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root: nucres, extract_resonance_data
+from nucres.ratesmc_output import read_ratesmc_out  # noqa: E402
+from extract_resonance_data import extract_data  # noqa: E402
+
+# Canonical column tuples (nucres.ratesmc_output names) of the RatesMC.out
+# layouts this analysis knows. Anything else is refused.
+RATESMC_LAYOUTS = {
+    ('T9', 'low', 'median', 'high', 'fu'): 'RatesMC 2.2+',
+    ('T9', 'low', 'classical', 'median', 'mean', 'high', 'mu', 'sigma', 'ad'): 'RatesMC 2.11',
+}
+CONT_TOP_HEADER = '# T9 component fraction'
+DATA_FLOOR_MB = 1e-10    # talys_opt_with_unc.py drops bins with y_exp <= this from the fit
+T9_TOLERANCE = 1e-6
+
+
+class UnknownLayoutError(ValueError):
+    """A file whose header does not match any layout this analysis knows."""
+
+
+def _at_temperatures(T: np.ndarray, values: np.ndarray, t9s: Iterable[float]) -> Dict[float, float]:
+    """Value at each requested T9 (exact grid match only); NaN if absent or <= 0."""
+    out = {}
+    for t in t9s:
+        i = int(np.argmin(np.abs(T - t))) if T.size else -1
+        ok = i >= 0 and abs(T[i] - t) < T9_TOLERANCE and np.isfinite(values[i]) and values[i] > 0
+        out[t] = float(values[i]) if ok else np.nan
+    return out
+
+
+def ratesmc_layout(path) -> Tuple[str, Dict[str, np.ndarray]]:
+    """Read a RatesMC.out and name its layout; raise UnknownLayoutError if unrecognised."""
+    table = read_ratesmc_out(path)
+    columns = tuple(table)
+    if columns not in RATESMC_LAYOUTS:
+        raise UnknownLayoutError(
+            f"{path}: unknown RatesMC.out layout {columns}; known layouts: "
+            + '; '.join(f"{v} {k}" for k, v in RATESMC_LAYOUTS.items()))
+    return RATESMC_LAYOUTS[columns], table
+
+
+def read_truth_rates(path, t9s: Iterable[float]) -> Optional[Tuple[str, Dict[float, float]]]:
+    """
+    Median rate at each T9 from a RatesMC.out, located by header.
+
+    Returns (layout name, {T9: rate}) or None if the file does not exist.
+    Raises UnknownLayoutError on an unrecognised header and ValueError on a
+    file without a header or rate rows.
+    """
+    if not os.path.exists(path):
+        return None
+    layout, table = ratesmc_layout(path)
+    return layout, _at_temperatures(table['T9'], table['median'], t9s)
+
+
+def read_top_fractions(path, t9s: Iterable[float]) -> Optional[Dict[float, Dict[str, float]]]:
+    """
+    {T9: {component: fraction}} from a RatesMC.cont.top written by tesseract.py
+    (header line '# T9 component fraction'). None if the file does not exist.
+    """
+    if not os.path.exists(path):
+        return None
+    t9s = tuple(t9s)
+    out: Dict[float, Dict[str, float]] = {t: {} for t in t9s}
+    seen_header = False
+    with open(path, errors='replace') as handle:
+        for line in handle:
+            if line.startswith('#'):
+                seen_header |= line.strip() == CONT_TOP_HEADER
+                continue
+            if not seen_header:
+                raise UnknownLayoutError(f"{path}: expected header {CONT_TOP_HEADER!r} before data.")
+            parts = line.split()
+            if len(parts) != 3:
+                raise UnknownLayoutError(f"{path}: expected 'T9 component fraction', got {line.strip()!r}.")
+            t = float(parts[0])
+            for tt in t9s:
+                if abs(t - tt) < T9_TOLERANCE:
+                    out[tt][parts[1]] = float(parts[2])
+    if not seen_header:
+        raise UnknownLayoutError(f"{path}: no {CONT_TOP_HEADER!r} header.")
+    return out
+
+
+def top_share(fractions: Optional[Dict[str, float]]) -> float:
+    """Largest single-component share of the rate (NaN if nothing is listed)."""
+    if not fractions:
+        return np.nan
+    return float(max(fractions.values()))
+
+
+def read_resonance_table(path) -> Optional[Dict[str, np.ndarray]]:
+    """
+    Resonant Contribution table of a RatesMC input as {column: array}, located
+    by the 'Ecm ...' header (Ecm in keV). None if the file does not exist.
+    Raises ValueError if the section or the Ecm/Jr columns are missing.
+    """
+    if not os.path.exists(path):
+        return None
+    df = extract_data(path)
+    for column in ('Ecm', 'Jr'):
+        if column not in df.columns:
+            raise UnknownLayoutError(f"{path}: no {column!r} column in {list(df.columns)}.")
+    return {c: df[c].to_numpy() for c in df.columns}
+
+
+def read_fit(path, t9s: Iterable[float]) -> Dict:
+    """
+    Fitted TALYS rate at each T9 and the lowest fitted energy from a
+    talys_opt npz. Returns {'status', 'fit': {T9: rate}, 'e_lo', 'chi2'};
+    status is 'ok', 'unreadable' (the npz cannot be loaded or lacks a key) or
+    'no_rate' (empty rate table).
+    """
+    t9s = tuple(t9s)
+    empty = {'fit': {t: np.nan for t in t9s}, 'e_lo': np.nan, 'chi2': np.nan}
+    try:
+        with np.load(path, allow_pickle=False) as z:
+            x = np.asarray(z['x_rate'], float)
+            y = np.asarray(z['y_best_rate'], float)
+            xe, ye = np.asarray(z['x_exp'], float), np.asarray(z['y_exp'], float)
+            lo = float(z['e_fit_min'])
+            hi = float(z['e_fit_max']) if 'e_fit_max' in z.files else np.inf
+            floor = float(z['exp_sigma_floor']) if 'exp_sigma_floor' in z.files else 0.0
+            width = float(z['bin_width']) if 'bin_width' in z.files else float(np.median(np.diff(xe)))
+            chi2 = float(z['chi2'])
+    except (OSError, KeyError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+        return {'status': f'unreadable: {type(exc).__name__}', **empty}
+    if x.size == 0:
+        return {'status': 'no_rate', **empty}
+    if not np.isfinite(hi) or hi <= 0:
+        hi = np.inf
+    floor = floor if floor > 0 else DATA_FLOOR_MB
+    used = np.flatnonzero((ye > floor) & (xe >= lo) & (xe <= hi))
+    e_lo = float(xe[used[0]] - width / 2) if used.size else np.nan
+    return {'status': 'ok', 'fit': _at_temperatures(x, y, t9s), 'e_lo': e_lo, 'chi2': chi2}

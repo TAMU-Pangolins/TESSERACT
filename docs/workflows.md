@@ -72,6 +72,47 @@ and rates in cm³ mol⁻¹ s⁻¹. A missing channel output is reported; the opt
 does not substitute another ejectile's rate. This selection does not cause TALYS
 to generate rate files that the installed version does not support.
 
+## Fit-versus-truth study analysis
+
+`post_processing/study_analysis/` turns a study (one directory per arm, each holding
+`<tag>/resonances/<reaction>/RUN_j/` truths and `<tag>/talys_opt/<setting>/RUN_j/*.npz` fits)
+into tables. Run from the repository root:
+
+```bash
+# 1. one sequential read-only pass -> truth.csv, states.csv, fits.csv
+python -m post_processing.study_analysis.extract --out ANALYSIS \
+    --arm ld1_cl0=STUDY/study_sf_ld1_cl0 --arm ld1_cl2=STUDY/study_sf_ld1_cl2 --arm ref_cl0=STUDY/study_cl0
+# 2. tables with bootstrap CIs -> completion, fit_truth, truth_spread, cluster_effect,
+#    arm_comparisons (.csv) and summary.md
+python -m post_processing.study_analysis.analyse --in ANALYSIS --out ANALYSIS/tables \
+    --pool 18Ne 22Mg 26Si 30S 34Ar --headline dE0.2_Emin0_Emaxnone
+# 3. check that arms assumed to share ladders really do (exit status 1 on any mismatch)
+python -m post_processing.study_analysis.check_pairing STUDY/study_sf_ld1_cl0 STUDY/study_sf_ld1_cl2
+```
+
+RatesMC.out is read by its header (2.11 and 2.2+ layouts); any other layout aborts the
+extraction. All ratios are factors, quoted as the median with the 16–84 % run spread, and
+every summary number carries a bootstrap 68 % CI (runs resampled with replacement, within
+each target, jointly across paired arms).
+
+| Quantity | Definition |
+| --- | --- |
+| fit/truth | exp of the 16/50/84 % percentiles of ln(fit/truth) over runs |
+| skill | $1 - \mathrm{Var}[\ln(\mathrm{fit}/\mathrm{truth})] / \mathrm{Var}[\ln \mathrm{truth}]$; 1 = follows the run-to-run truth (up to a constant bias), 0 = no better than a constant, < 0 = worse |
+| corr | correlation of ln fit with ln truth (NaN when the fit is the same in every run) |
+| captured share | $\mathrm{median}\,\ln(\mathrm{fit}_2/\mathrm{fit}_0) / \mathrm{median}\,\ln(\mathrm{truth}_2/\mathrm{truth}_0)$ over paired runs; 0 = the fit does not move, 1 = full capture. `legacy_ratio_share` = median of $(\mathrm{fit}_2/\mathrm{fit}_0)/(\mathrm{truth}_2/\mathrm{truth}_0)$, the old definition, which scores a static fit as 1/truth shift |
+| completion flag | `complete` (≥ 95 % of truth runs have a fit), else `selected` if failed and completed runs differ in ln truth, top-component share or the dominant-cluster flag (two-sided Mann–Whitney p < 0.05), `random_failures` if not, `untested` if nothing could be compared, `no_fits` if no run has a fit |
+
+In pooled rows skill and corr are computed within target (values centred per target), so
+target-to-target differences do not count as skill.
+
+**Pairing rule.** Arms are *paired* only if they share ladders, i.e. use the same level
+density (the `ld1`/`ld2`/`hfb`/`ref` token in the arm name) with the same seeds: cl0 vs cl2,
+and sf vs emp at the same ld. ld1 vs ld2, and the old reference (`ref`, constant θ² + HFB)
+vs any new-model arm, draw different ladders from the same seed and are *unpaired*: they are
+compared as a ratio of medians with an independent bootstrap, never as a per-run ratio.
+Every comparison row says `paired` or `unpaired`.
+
 ## A. Generate a Spectrum from HFB Densities
 
 The complete HFB level-density dataset is downloaded and cached automatically
