@@ -43,3 +43,6 @@ old_code_and_files/
 
 # Checked-in TALYS level-density tables (scripts/make_talys_ld_tables.py).
 !data/densities/talys-ld*/*.tab
+
+# Test fixtures are real (trimmed) pipeline files and must be tracked.
+!tests/fixtures/**
