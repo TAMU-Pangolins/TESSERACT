@@ -307,8 +307,18 @@ parameter's line or `fit_constraints` sets its own width (below).
   - Weighting by the model (σ = r m) would be biased high.
   - Expect a larger run-to-run spread at fine binning: resonance peaks now
     carry weight. That spread is honest variance, not bias.
-  - chi^2 is in squared standard deviations under either objective, so the
-    prior keeps its meaning.
+  - Each bin's weight relative to a relative-residual fit is (m/s)². Where
+    TALYS(x0) has the wrong energy dependence the weighting follows TALYS, not
+    the data. In the study TALYS(x0) is too flat, so the Gamow window is
+    weighted ×0.05–0.12 relative to E > 5 MeV. The prior's weight relative to
+    chi^2 changes by the same factor.
+- `gamma_deviance` (also `gamma`): chi^2 = Σ 2[u − 1 − ln u]/r² with u = y/m,
+  the deviance of a Gamma GLM, ≈ Σ [(y − m)/(r m)]² near the fit. Its
+  estimating equation Σ (y − m)/(r m)² ∂m/∂θ = 0 also has zero mean when
+  E[y] = m. It is the quasi-likelihood with s refreshed to m until it stops
+  moving (IRLS), so it needs no x0 run and does not depend on TALYS(x0).
+  chi^2 is in squared relative standard deviations, as for `log`, so the
+  prior keeps its meaning. This is the recommended unbiased objective.
 
 **Per-parameter priors and bounds.** Options after `x0 lo hi` apply to that
 parameter only. Lines without options parse exactly as before.
@@ -320,7 +330,7 @@ parameter only. Lines without options parse exactly as before.
 | `box=<r>` | Narrow the bounds to x0 ∓ r·\|x0\|. |
 | `box_abs=<w>` | Narrow the bounds to x0 ∓ w. |
 
-A box only narrows: `lo hi` remain hard limits.
+A box only narrows: `lo hi` remain hard limits. A box around an x0 outside `lo hi` is refused.
 
 `fit_constraints = evaluator` applies an evaluator-style preset, keyed by the
 TALYS keyword. Options written on a line take precedence over the preset, and
@@ -358,7 +368,7 @@ E0 13 25    -1.328  -5.0   5.0   box_abs=1.0  prior_abs=0.5
 | `e_fit_max` | unset | Only bins with E <= e_fit_max (MeV) enter chi^2, e.g. to leave out energies where the sampled resonances overlap strongly. Unset: no upper limit. |
 | `exp_sigma_floor` | `1e-10` | Only bins whose data cross section exceeds this value (mb) enter chi^2, standing in for an experiment's sensitivity: lower bins are treated as unmeasured and TALYS extrapolates through them. Combines with `e_fit_min`/`e_fit_max`. The default only drops empty bins. |
 | `exp_rel_err` | `0.10` | Relative uncertainty of points without one (the data file's third column, an absolute uncertainty, is used where present). |
-| `fit_objective` | `log` | Data term: `log` (chi^2 in ln σ) or `quasi_likelihood` (also `ql`): linear residual with a fixed per-bin scale. See above. |
+| `fit_objective` | `log` | Data term: `log` (chi^2 in ln σ), `quasi_likelihood` (also `ql`): linear residual with a fixed per-bin scale, or `gamma_deviance` (also `gamma`): Gamma-GLM deviance, the quasi-likelihood with s = m (no x0 run). See above. |
 | `fit_constraints` | `none` | `evaluator`: preset bounds and priors per TALYS keyword. See above. |
 | `prior_rel_std` | `0.15` | Relative prior width for parameters without their own; `0` disables it. |
 | `prior_abs_floor` | `0.01` | Floor on \|x0\| in the prior width. |
@@ -366,6 +376,7 @@ E0 13 25    -1.328  -5.0   5.0   box_abs=1.0  prior_abs=0.5
 | `method` | `Powell` | `Powell`, `Nelder-Mead` (scipy `minimize`), or `least_squares` (also `lsq`, `trf`). |
 | `maxiter` | `250` | Iteration (minimize) or evaluation (least_squares) limit. |
 | `xtol`, `ftol` | `1e-3`, `1e-3` | Tolerances; Nelder-Mead uses `xatol`/`fatol` (default: `xtol`/`ftol`). |
+| `final_jacobian` | `n` | `y`: after a Powell or Nelder-Mead fit, compute the forward-difference Jacobian at the optimum (steps `lsq_diff_step`) and save it. least_squares always saves its own. |
 | `gtol`, `lsq_diff_step`, `lsq_workers` | `1e-8`, `1e-2`, `1` | least_squares only: gradient tolerance, relative finite-difference step, parallel TALYS runs for the Jacobian. |
 | `debug_every` | `10` | Print every n-th evaluation. |
 | `rates_mc_file` | `RatesMC.out` | RatesMC table drawn on the rate plot. |
@@ -415,18 +426,22 @@ Saved fit archives include `y_xs_binned`, `objective`, `chi2`, `chi2_red`,
 `prior`, `dof`, `e_fit_min`, `bin_width`, and `talys_points_per_bin`.
 Since 2026-12-06 they also include:
 
-- `fit_objective` (`log` or `quasi_likelihood`).
-- `fit_scale`: s per bin. NaN for `log`.
+- `fit_objective` (`log`, `quasi_likelihood` or `gamma_deviance`).
+- `fit_scale`: s per bin. NaN for `log` and `gamma_deviance`.
 - `fit_mask`: the bins in chi^2.
 - `chi2_residuals`: per bin, NaN outside the fit. Their squares sum to `chi2`.
 - `prior_residuals` and `prior_sigma` per parameter. `prior_sigma` is inf where a
   parameter has no prior.
 - `param_x0`, `param_lo` and `param_hi`: the bounds used.
-- `at_lower_bound` and `at_upper_bound`: within 0.1 % of the range.
-- `jacobian`: the final least-squares Jacobian of the residual vector. Its rows
-  are the fit bins in mask order, then one prior row per parameter when there
-  is a prior. A covariance follows as (JᵀJ)⁻¹. It is an empty (0, n) array for
-  Powell and Nelder-Mead.
+- `at_lower_bound` and `at_upper_bound`: within 1 % of the range.
+- `bound_distance`: the distance to the nearer bound as a fraction of the range.
+- `jacobian`: the final Jacobian of the residual vector. Its rows are the fit
+  bins in mask order, then one prior row per parameter when there is a prior.
+  A covariance follows as (JᵀJ)⁻¹.
+  - least_squares: always saved.
+  - Powell and Nelder-Mead: saved with `final_jacobian = y`, which costs one
+    TALYS run per parameter plus one. A column whose run failed is NaN.
+    Otherwise it is an empty (0, n) array.
 
 Readers of older archives see none of these keys.
 These values describe the saved parameter vector and predictions.

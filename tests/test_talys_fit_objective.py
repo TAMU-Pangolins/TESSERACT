@@ -149,6 +149,7 @@ class QuasiLikelihoodResidualTest(unittest.TestCase):
     def test_log_is_the_default_and_unknown_objectives_are_refused(self):
         self.assertEqual(topt.fit_objective_name({}), 'log')
         self.assertEqual(topt.fit_objective_name({'fit_objective': 'QL'}), 'quasi_likelihood')
+        self.assertEqual(topt.fit_objective_name({'fit_objective': 'gamma'}), 'gamma_deviance')
         with self.assertRaisesRegex(ValueError, 'fit_objective'):
             topt.fit_objective_name({'fit_objective': 'linear'})
         x = np.array([1.0, 2.0])
@@ -318,6 +319,7 @@ class SavedDiagnosticsTest(unittest.TestCase):
         self.assertEqual(list(d['at_lower_bound']), [True, False, False])
         self.assertEqual(list(d['at_upper_bound']), [False, False, True])
         self.assertEqual(d['jacobian'].shape, (0, 3))
+        np.testing.assert_allclose(d['bound_distance'], [5e-4, 0.5, 5e-4])
 
     def test_main_saves_the_diagnostics_and_the_analysis_reader_still_reads_them(self):
         from post_processing.study_analysis import readers
@@ -359,6 +361,123 @@ class SavedDiagnosticsTest(unittest.TestCase):
             fit = readers.read_fit(npz, (0.5, 1.0, 2.0))
             self.assertEqual(fit['status'], 'ok')
             self.assertEqual(fit['fit'][1.0], 1e-5)
+
+
+class GammaDevianceTest(unittest.TestCase):
+    """The Gamma deviance follows the arithmetic mean like the quasi-likelihood, without depending on x0."""
+
+    def test_recovers_the_arithmetic_mean(self):
+        rng = np.random.default_rng(1)
+        x_exp = np.linspace(1.0, 9.0, 4000)
+        x = rng.chisquare(2, x_exp.size) / 2.0
+        gd, obj = fit_scale_model(smooth(x_exp) * x, x_exp, 'gamma_deviance')
+        log, _ = fit_scale_model(smooth(x_exp) * x, x_exp, 'log')
+        self.assertLess(abs(gd.x[0] - 1.0), 3 * np.std(x) / np.sqrt(x.size))
+        self.assertGreater(np.log(gd.x[0] / log.x[0]), 0.4)              # log: exp(-gamma) = 0.56
+        self.assertTrue(np.all(np.isnan(obj.scale)))                     # no x0 run, no scale
+
+    def test_quasi_likelihood_depends_on_x0_when_the_model_cannot_follow_the_data_and_gamma_does_not(self):
+        # Data steeper than c * smooth * E^k can follow (TALYS 'too flat'), with
+        # Porter-Thomas fluctuations. The fixed-s quasi-likelihood weights each
+        # bin by (m/s)^2, so its answer moves with x0; the deviance does not.
+        rng = np.random.default_rng(5)
+        x_exp = np.linspace(1.0, 9.0, 400)
+        y = smooth(x_exp) * np.exp(-0.6 * np.log(x_exp / 3.0) ** 2) * rng.chisquare(2, x_exp.size) / 2.0
+        low = x_exp < 2.0                                                # the 'Gamow window'
+        got = {}
+        for objective in ('quasi_likelihood', 'gamma_deviance'):
+            for x0 in ((1.0, 0.0), (0.3, 1.2), (3.0, -1.2)):
+                res, _ = fit_scale_model(y, x_exp, objective, x0=x0, slope=True)
+                c, k = res.x
+                got[objective, x0] = np.sum(c * smooth(x_exp[low]) * x_exp[low] ** k)
+        ql = [got['quasi_likelihood', x0] for x0 in ((1.0, 0.0), (0.3, 1.2), (3.0, -1.2))]
+        gd = [got['gamma_deviance', x0] for x0 in ((1.0, 0.0), (0.3, 1.2), (3.0, -1.2))]
+        self.assertGreater(max(ql) / min(ql), 1.3)
+        self.assertLess(max(gd) / min(gd), 1.001)
+
+
+class ReviewFixesTest(unittest.TestCase):
+    def test_gamma_deviance_residual(self):
+        x = np.array([1.0, 2.0, 3.0])
+        y = np.array([10.0, 20.0, 30.0])
+        m = np.array([20.0, 20.0, 10.0])
+        cfg = {'opt_params': [SimpleNamespace(name='p', x0=1.0, lo=0.0, hi=2.0)],
+               'script': {'exp_rel_err': '0.10', 'prior_rel_std': '0', 'debug_every': '0',
+                          'fit_objective': 'gamma_deviance'}}
+        with patch.object(topt, 'run_talys_get_xs', return_value=(x, m)) as talys:
+            obj = topt.make_objective(cfg, x, y, 0.1 * y, np.ones(3, bool))
+            r = obj.residuals(np.array([1.0]))
+        self.assertEqual(talys.call_count, 1)                      # no x0 run
+        u = y / m
+        np.testing.assert_allclose(r ** 2, 2 * (u - 1 - np.log(u)) / 0.01)
+        np.testing.assert_array_equal(np.sign(r), [-1.0, 0.0, 1.0])
+
+    def test_box_around_an_x0_outside_the_bounds_is_refused(self):
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            topt._parse_opt_line('E0 12 22 -6 -5 5 box_abs=0.5')
+        ops = [topt._parse_opt_line('E0 12 22 -6 -5 5')]                # no box: parsed as before
+        with self.assertRaisesRegex(ValueError, 'outside'), quiet():
+            topt.apply_fit_constraints(ops, 'evaluator')
+
+    def test_final_jacobian_for_powell_with_a_failed_column(self):
+        centres = np.arange(1.1, 4.0, 0.2)
+        truth = 1e3 * smooth(centres)
+        ops = [topt._parse_opt_line('c 1.0 0.1 10'), topt._parse_opt_line('k 0.0 -2 2')]
+        cfg = {'opt_params': ops, 'script': {'prior_rel_std': '0', 'debug_every': '0', 'lsq_diff_step': '1e-3'}}
+
+        def talys(p, _cfg):
+            if p[1] > 0.0005:                                          # k shifted up: TALYS fails
+                return None
+            return centres, p[0] * 1e3 * smooth(centres) * centres ** p[1]
+
+        with patch.object(topt, 'run_talys_get_xs', side_effect=talys), quiet():
+            obj = topt.make_objective(cfg, centres, truth, 0.1 * truth, np.ones(centres.size, bool))
+            J = topt.final_jacobian(obj, np.array([1.0, 0.0]), ops, cfg['script'])
+            self.assertIsNone(topt.final_jacobian(obj, np.array([1.0, 1.0]), ops, cfg['script']))
+        np.testing.assert_allclose(J[:, 0], -np.log1p(1e-3) / 1e-3 / 0.1, rtol=1e-9)   # forward difference of -ln(c)/0.1
+        self.assertTrue(np.all(np.isnan(J[:, 1])))
+
+    def test_main_saves_a_jacobian_for_powell_only_on_request(self):
+        centres = np.arange(1.1, 4.0, 0.2)
+        truth = 1e3 * smooth(centres)
+        for flag, rows in (('y', centres.size), ('n', 0)):
+            with self.subTest(final_jacobian=flag), tempfile.TemporaryDirectory() as d:
+                data = Path(d) / 'fit_dE_0.2_run0.csv'
+                data.write_text("# E,sigma| dE=0.2\n" + "".join(f"{e},{s}\n" for e, s in zip(centres, truth)))
+                ops = [topt._parse_opt_line('c 1.2 0.1 10')]
+                script = {'exp_file': str(data), 'talys_output_dir': d, 'method': 'Powell', 'e_fit_min': '0',
+                          'debug_every': '0', 'maxiter': '40', 'prior_rel_std': '0', 'final_jacobian': flag,
+                          'fit_objective': 'gamma_deviance'}
+                cfg = {'opt_params': ops, 'script': script, 'tar': 'Mg', 'proj': 'a', 'ejec': 'p', 'residual': 'Al'}
+                talys = lambda p, c: (c['_talys_E_cm'], p[0] * 1e3 * smooth(c['_talys_E_cm']))
+                with patch('sys.argv', ['talys_opt_with_unc.py']), \
+                        patch.object(topt, 'load_config', return_value=cfg), \
+                        patch.object(topt, 'run_talys_get_xs', side_effect=talys), \
+                        patch.object(topt, 'run_talys_get_rate', return_value=((np.array([1.0]), np.array([1.0])), None)), \
+                        patch.object(topt, 'plot_best_fit_xs'), patch.object(topt, 'plot_reaction_rate'), quiet():
+                    topt.main()
+                with np.load(Path(d) / 'RUN_0' / 'talys_results_fit_dE_0.2_run0.npz') as z:
+                    self.assertEqual(z['jacobian'].shape, (rows, 1))
+                    self.assertEqual(str(z['fit_objective']), 'gamma_deviance')
+                    self.assertAlmostEqual(float(z['params_best'][0]), 1.0, delta=0.01)
+                    self.assertEqual(z['bound_distance'].shape, (1,))
+
+
+class FailedRunCostTest(unittest.TestCase):
+    def test_a_failed_run_costs_more_than_any_valid_point(self):
+        # Quasi-likelihood with data 300x above TALYS(x0): valid residuals ~3e3,
+        # so a fixed 1e3 per entry would make a TALYS failure look better.
+        x = np.array([1.0, 2.0, 3.0])
+        s = np.array([1.0, 1.0, 1.0])
+        y = 300.0 * s
+        cfg = {'opt_params': [SimpleNamespace(name='p', x0=1.0, lo=0.0, hi=2.0)],
+               'script': {'exp_rel_err': '0.10', 'prior_rel_std': '0', 'debug_every': '0',
+                          'fit_objective': 'quasi_likelihood'}}
+        with patch.object(topt, 'run_talys_get_xs', side_effect=[(x, s), (x, s), None]):
+            obj = topt.make_objective(cfg, x, y, 0.1 * y, np.ones(3, bool))
+            valid = obj.residuals(np.array([1.0]))
+            failed = obj.residuals(np.array([1.5]))
+        self.assertGreater(np.sum(failed ** 2), np.sum(valid ** 2))
 
 
 if __name__ == '__main__':

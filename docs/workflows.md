@@ -76,15 +76,19 @@ to generate rate files that the installed version does not support.
 
 The default fit minimises chi^2 in ln σ, which follows the local geometric mean of
 fluctuating resonant data, while the rate needs the arithmetic mean. For fit-versus-truth
-studies, set `fit_objective = quasi_likelihood`: a linear residual divided by a per-bin
-scale that is fixed at the TALYS prediction at x0, which is unbiased for the arithmetic
-mean.
+studies, set `fit_objective = gamma_deviance`. It is the Gamma-GLM deviance, which is
+unbiased for the arithmetic mean and independent of the starting parameters.
+
+`quasi_likelihood` is unbiased only when the model can follow the data. Its per-bin scale is
+fixed at TALYS(x0), so where TALYS has the wrong energy dependence the weighting, and hence
+the result, depends on x0.
 
 - `fit_constraints = evaluator`, or `prior=`/`prior_abs=`/`box=`/`box_abs=` on `\opt`
   lines, restricts the parameters to evaluator-style ranges with their own prior widths.
 - On a fixed TALYS grid, bins are averaged over 20 Gauss-Legendre nodes by default.
-- Each npz records the objective, the scale, chi^2 per bin, bound flags and the final
-  Jacobian.
+- Each npz records the objective, the scale, chi^2 per bin, bound flags and distances, and
+  the final Jacobian. least_squares saves the Jacobian always; Powell and Nelder-Mead save it
+  with `final_jacobian = y`.
 
 Details are in [configuration](configuration.md#talys).
 

@@ -14,7 +14,7 @@ from documentation_changes import changed_paths
 TARGETED_TESTS = {
     'talys_opt_with_unc.py': ('test_talys_statistics.py', 'test_lab_to_cm.py',
                             'test_talys_output_selection.py', 'test_talys_fit_records.py',
-                            'test_talys_structure_path.py'),
+                            'test_talys_structure_path.py', 'test_talys_fit_objective.py'),
     'plot_talys_results_new.py': ('test_talys_statistics.py', 'test_analysis_selection.py'),
     'post_processing/plot_talys_results_new.py': ('test_talys_statistics.py', 'test_analysis_selection.py'),
     'post_processing/calc_gamow_window_cdf.py': ('test_gamow_window.py',),
@@ -31,7 +31,7 @@ TARGETED_TESTS = {
     'scripts/plot_rate_ratio_wide.py': ('test_talys_statistics.py',),
     'scripts/deploy_commit.sh': ('test_provenance.py',),
     **{f'post_processing/study_analysis/{name}.py': ('test_study_analysis.py', 'test_check_pairing.py')
-       for name in ('__init__', 'stats', 'pairing', 'readers', 'extract', 'analyse', 'check_pairing')},
+       for name in ('__init__', 'stats', 'pairing', 'readers', 'extract', 'analyse', 'check_pairing', 'floor')},
 }
 SHARED_FILES = {'pyproject.toml', 'uv.lock', '.github/workflows/tests.yml', 'tesseract.py'}
 SHARED_DIRECTORIES = ('common/', 'nucres/', '.github/scripts/')

@@ -4,8 +4,9 @@ TALYS parameter optimiser — driven by tesseract.in.
 
 Optimises any set of TALYS parameters listed in the \\opt block of
 tesseract.in by minimising a fit objective for the configured reaction: chi2 in
-ln(sigma) (fit_objective = log, the default) or a quasi-likelihood chi2 with a
-fixed per-bin scale (fit_objective = quasi_likelihood), plus a Gaussian prior.
+ln(sigma) (fit_objective = log, the default), a quasi-likelihood chi2 with a
+fixed per-bin scale (quasi_likelihood) or a Gamma-GLM deviance
+(gamma_deviance), plus a Gaussian prior.
 Three optimisers are available via method = ... in [talys]:
 
     Powell         scipy.optimize.minimize, derivative-free (default)
@@ -52,7 +53,7 @@ _SCRIPT_KEYS = frozenset({
     'debug_every', 'exp_file', 'output_file', 'rates_mc_file',
     'rate_xmin', 'rate_xmax', 'plot_log_y_xs', 'plot_log_y_rate',
     'talys_output_dir', 'exp_energy_frame', 'talys_xs_file', 'talys_points_per_bin', 'exp_bin_width',
-    'talys_grid_step', 'fit_objective', 'fit_constraints',
+    'talys_grid_step', 'fit_objective', 'fit_constraints', 'final_jacobian',
     # least_squares-only settings
     'gtol', 'lsq_diff_step', 'lsq_workers',
 })
@@ -191,6 +192,8 @@ def _narrow_bounds(x0: float, lo: float, hi: float, box_rel: Optional[float] = N
         return lo, hi
     if half < 0:
         raise ValueError(f"box half-width must be >= 0, got {half}")
+    if not lo <= x0 <= hi:
+        raise ValueError(f"x0 = {x0} lies outside [{lo}, {hi}]; a box around it would be empty or exclude it")
     return max(lo, x0 - half), min(hi, x0 + half)
 
 
@@ -850,7 +853,9 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     ln(y) with ln(TALYS bin average); 'quasi_likelihood' compares y with the
     bin average linearly, each bin divided by rel_err * s with s fixed (the
     TALYS bin average at x0, or ``scale`` when given; see
-    quasi_likelihood_scale).
+    quasi_likelihood_scale), so its weighting depends on TALYS(x0);
+    'gamma_deviance' uses the Gamma-GLM deviance, the quasi-likelihood with
+    s = m at convergence (no x0 dependence).
 
     Returns a callable ``objective(params) -> float`` giving chi2 + prior,
     the log-posterior up to a constant (chi2 is NOT divided by the degrees
@@ -870,7 +875,8 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
         objective.statistics(params, model_cross_sections) -> dict
             Diagnostics for supplied raw TALYS predictions, without a new run.
         objective.scale          — quasi-likelihood s per bin (NaN for log)
-        objective.fit_objective  — 'log' or 'quasi_likelihood'
+        objective.fit_objective  — 'log', 'quasi_likelihood' or 'gamma_deviance'
+        objective.evaluate(params) -> (residual vector or None on failure, loss)
 
     Both callables share a single evaluation routine, so the loss, prior,
     checkpointing and debug printout are identical for every optimiser.
@@ -935,12 +941,22 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     n_resid    = n_fit + (len(opt_params) if prior_sigma is not None else 0)
     FAIL_RESID = 1e3
 
-    state = {'count': 0, 'best': (np.inf, None), 'best_parts': None}
+    state = {'count': 0, 'best': (np.inf, None), 'best_parts': None, 'worst': 0.0}
     lock  = threading.Lock()
 
     def _data_residuals(y_t):
         if OBJECTIVE == 'quasi_likelihood':
             return (y_exp[mask] - y_t[mask]) / sigma_lin
+        if OBJECTIVE == 'gamma_deviance':
+            # Signed deviance residual of a Gamma GLM: its square is
+            # 2 [u - 1 - ln u] / rel^2 with u = y/m, ~ ((y - m)/(rel m))^2 near
+            # u = 1. The score sum (y - m)/(rel m)^2 dm/dtheta = 0 has zero
+            # mean when E[y] = m (arithmetic mean, like the quasi-likelihood),
+            # and it is the fixed point of quasi-likelihood with s refreshed
+            # to m: no x0 run, no dependence on TALYS(x0), relative weighting.
+            u = np.maximum(y_exp[mask], FLOOR) / np.maximum(y_t[mask], FLOOR)
+            dev = 2.0 * (u - 1.0 - np.log(u))
+            return np.sign(u - 1.0) * np.sqrt(np.maximum(dev, 0.0)) / sigma_ln
         # Log space. Clamp before taking logarithms; adding FLOOR would bias
         # positive cross sections above the guard and change their relative
         # residuals.
@@ -1003,6 +1019,7 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
         chi2, chi2_red, prior = parts['chi2'], parts['chi2_red'], parts['prior']
 
         with lock:
+            state['worst'] = max(state['worst'], total)
             if total < state['best'][0]:
                 state['best'] = (total, params.copy())
                 state['best_parts'] = parts.copy()
@@ -1036,7 +1053,13 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     def residuals(params: np.ndarray) -> np.ndarray:
         """Residual vector r with sum(r**2) = chi2 + prior (least_squares)."""
         r, _ = _evaluate(params)
-        return np.full(n_resid, FAIL_RESID) if r is None else r
+        if r is not None:
+            return r
+        # A failed run must cost more than every valid point seen so far:
+        # quasi-likelihood residuals are unbounded, so a fixed 1e3 per entry
+        # can undercut a valid region and a trust-region step would accept
+        # the failure.
+        return np.full(n_resid, max(FAIL_RESID, np.sqrt(10.0 * state['worst'] / n_resid)))
 
     def statistics(params, model_cross_sections, diagnostics=False):
         """Return objective, chi-square, prior, and degrees of freedom.
@@ -1067,6 +1090,7 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
 
     objective.statistics = statistics
     objective.residuals = residuals
+    objective.evaluate  = _evaluate
     objective.state     = state
     objective.scale     = scale
     objective.fit_objective = OBJECTIVE
@@ -1077,14 +1101,15 @@ _OBJECTIVE_ALIASES = {
     'log': 'log', 'ln': 'log', 'log_chi2': 'log',
     'quasi_likelihood': 'quasi_likelihood', 'quasi-likelihood': 'quasi_likelihood',
     'ql': 'quasi_likelihood',
+    'gamma_deviance': 'gamma_deviance', 'gamma': 'gamma_deviance', 'deviance': 'gamma_deviance',
 }
 
 
 def fit_objective_name(script: dict) -> str:
-    """'log' (default) or 'quasi_likelihood', from fit_objective in [talys]."""
+    """'log' (default), 'quasi_likelihood' or 'gamma_deviance', from fit_objective in [talys]."""
     text = str(script.get('fit_objective', 'log')).strip().lower()
     if text not in _OBJECTIVE_ALIASES:
-        raise ValueError(f"fit_objective must be 'log' or 'quasi_likelihood', got {text!r}")
+        raise ValueError(f"fit_objective must be 'log', 'quasi_likelihood' or 'gamma_deviance', got {text!r}")
     return _OBJECTIVE_ALIASES[text]
 
 
@@ -1215,7 +1240,37 @@ def run_least_squares(obj, x0: np.ndarray, cfg: dict):
     )
 
 
-BOUND_TOLERANCE = 1e-3    # a parameter within this fraction of its range of a bound is "at" it
+def final_jacobian(obj, x, opt_params, script):
+    """
+    Forward-difference Jacobian of obj.residuals at x (one TALYS run per
+    parameter, stepping backwards at an upper bound), the same steps as
+    run_least_squares uses. For Powell / Nelder-Mead fits with
+    final_jacobian = y, so every fit can record (J^T J)^-1.
+    """
+    lo = np.array([op.lo for op in opt_params], dtype=float)
+    hi = np.array([op.hi for op in opt_params], dtype=float)
+    x = np.asarray(x, dtype=float)
+    steps = float(script.get('lsq_diff_step', '1e-2')) * np.maximum(np.abs(x), 1.0)
+    steps = np.where(x + steps > hi, -steps, steps)
+    # obj.evaluate returns None for a failed or out-of-bounds run; that
+    # column is NaN rather than a difference against the failure penalty.
+    r0, _ = obj.evaluate(x)
+    if r0 is None:
+        print("[final_jacobian] TALYS failed at the best fit; no Jacobian saved.", flush=True)
+        return None
+    J = np.full((len(r0), len(x)), np.nan)
+    for i in range(len(x)):
+        xp = x.copy()
+        xp[i] += steps[i]
+        r, _ = obj.evaluate(xp)
+        if r is None:
+            print(f"[final_jacobian] TALYS failed for {opt_params[i].name}; its column is NaN.", flush=True)
+            continue
+        J[:, i] = (r - r0) / steps[i]
+    return J
+
+
+BOUND_TOLERANCE = 1e-2    # within this fraction of its range of a bound is "at" it (round-1A definition)
 
 
 def parameter_diagnostics(opt_params, params_best, jacobian=None) -> dict:
@@ -1234,6 +1289,7 @@ def parameter_diagnostics(opt_params, params_best, jacobian=None) -> dict:
     return {'param_x0': np.array([op.x0 for op in opt_params], dtype=float),
             'param_lo': lo, 'param_hi': hi,
             'at_lower_bound': p <= lo + tol, 'at_upper_bound': p >= hi - tol,
+            'bound_distance': np.minimum(p - lo, hi - p) / np.where(hi > lo, hi - lo, np.inf),
             'jacobian': jac}
 
 
@@ -1865,7 +1921,10 @@ def main():
     fit_info = obj.statistics(params_best, y_t, diagnostics=True)
     fit_info.update(optimizer_objective=float(res.fun), e_fit_min=E_FIT_MIN, e_fit_max=E_FIT_MAX,
                     exp_sigma_floor=SIGMA_FLOOR, talys_points_per_bin=N_PER_BIN, bin_width=BIN_WIDTH)
-    fit_info.update(parameter_diagnostics(opt_params, params_best, getattr(res, 'jac', None)))
+    jac = getattr(res, 'jac', None)
+    if jac is None and str(script.get('final_jacobian', 'n')).strip().lower() in ('y', 'yes', 'true', '1'):
+        jac = final_jacobian(obj, params_best, opt_params, script)
+    fit_info.update(parameter_diagnostics(opt_params, params_best, jac))
     if GRID_STEP:
         fit_info.update(talys_grid_step=GRID_STEP)
     y_bin = talys_to_bins(y_t, cfg, len(y_exp))

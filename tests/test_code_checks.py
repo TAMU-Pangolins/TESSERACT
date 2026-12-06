@@ -19,12 +19,12 @@ class CodeTestSelectionTest(unittest.TestCase):
                  'test_data.py', 'test_lab_to_cm.py', 'test_gamow_window.py',
                  'test_ratesmc_export.py', 'test_resonance_sum.py',
                  'test_ratesmc_execution.py', 'test_ratesmc_templates.py',
-                 'test_talys_fit_records.py', 'test_talys_output_selection.py',
+                 'test_talys_fit_objective.py', 'test_talys_fit_records.py', 'test_talys_output_selection.py',
                  'test_talys_statistics.py', 'test_talys_structure_path.py']
 
     def test_optimizer_selects_statistics_energy_frame_and_channel_tests(self):
         selected, _ = code_checks.select_tests(['talys_opt_with_unc.py'], self.AVAILABLE)
-        self.assertEqual(selected, ['test_lab_to_cm.py', 'test_talys_fit_records.py',
+        self.assertEqual(selected, ['test_lab_to_cm.py', 'test_talys_fit_objective.py', 'test_talys_fit_records.py',
                                    'test_talys_output_selection.py', 'test_talys_statistics.py',
                                    'test_talys_structure_path.py'])
 
@@ -66,7 +66,7 @@ class CodeTestSelectionTest(unittest.TestCase):
             ['talys_opt_with_unc.py', 'scripts/plot_talys_param_grid.py', 'download_data.py'],
             self.AVAILABLE)
         self.assertEqual(selected, ['test_analysis_selection.py', 'test_data.py', 'test_lab_to_cm.py',
-                                   'test_talys_fit_records.py', 'test_talys_output_selection.py',
+                                   'test_talys_fit_objective.py', 'test_talys_fit_records.py', 'test_talys_output_selection.py',
                                    'test_talys_statistics.py', 'test_talys_structure_path.py'])
 
     def test_missing_target_or_unavailable_comparison_requires_the_full_suite(self):
