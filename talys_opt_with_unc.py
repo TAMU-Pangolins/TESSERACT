@@ -20,6 +20,7 @@ Usage:
 """
 
 import argparse
+import errno
 import fcntl
 import glob
 import os
@@ -59,6 +60,30 @@ _LSQ_METHODS = frozenset({'least_squares', 'least-squares', 'lsq', 'trf'})
 
 FLOOR = 1e-12
 BIG   = 1e99
+
+# Exit status when the working disk is full or over quota (EX_TEMPFAIL). The
+# fit's checkpoint is kept, tesseract.py passes the status on, and the Condor
+# job files start such a job again, so it resumes from the checkpoint.
+EXIT_SCRATCH = 75
+# Exit status when TALYS fails at the best-fit parameters for any other reason.
+EXIT_FIT_FAILED = 3
+
+_SCRATCH_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT})
+_SCRATCH_MESSAGES = ("No space left on device", "Disk quota exceeded")
+
+
+class ScratchSpaceError(RuntimeError):
+    """The disk TALYS works on is full or over quota.
+
+    Not a property of the parameters, so it is not scored as a failed TALYS
+    evaluation (a penalty would steer the fit): the fit stops instead.
+    """
+
+
+def is_scratch_error(exc: BaseException) -> bool:
+    """True for a full or over-quota disk (ScratchSpaceError, ENOSPC or EDQUOT)."""
+    return isinstance(exc, ScratchSpaceError) or (
+        isinstance(exc, OSError) and exc.errno in _SCRATCH_ERRNOS)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -335,6 +360,10 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
                 print(f"[TALYS] stdout:\n{p.stdout.strip()}", flush=True)
             if p.stderr.strip():
                 print(f"[TALYS] stderr:\n{p.stderr.strip()}", flush=True)
+            text = f"{p.stdout}\n{p.stderr}"
+            for message in _SCRATCH_MESSAGES:
+                if message in text:
+                    raise ScratchSpaceError(f"TALYS could not write in {workdir}: {message}")
             return False
         if verbose:
             print(f"[TALYS] returncode=0", flush=True)
@@ -343,10 +372,14 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
             files = os.listdir(workdir)
             print(f"[TALYS] files in workdir: {sorted(files)}", flush=True)
         return True
+    except ScratchSpaceError:
+        raise
     except FileNotFoundError:
         print("[TALYS] ERROR: 'talys' executable not found on PATH.", flush=True)
         return False
     except Exception as exc:
+        if is_scratch_error(exc):
+            raise ScratchSpaceError(f"TALYS could not run in {workdir}: {exc}") from exc
         print(f"[TALYS] ERROR: {exc}", flush=True)
         return False
 
@@ -1470,9 +1503,13 @@ def main():
     # ── Best-fit XS curve ─────────────────────────────────────────────────────
     out_xs = run_talys_get_xs(params_best, cfg)
     if out_xs is None:
-        print("\nWARNING: TALYS failed at best-fit parameters.")
+        # Not a full disk (that raises ScratchSpaceError): drop the checkpoint
+        # so a re-run does not resume at these parameters, and exit non-zero
+        # so tesseract.py and Condor see a failed fit, not a finished one.
+        print("\nERROR: TALYS failed at best-fit parameters; no results were saved.",
+              flush=True)
         checkpoint_clear(checkpoint_path, checkpoint_key)
-        return
+        raise SystemExit(EXIT_FIT_FAILED)
     x_t, y_t = out_xs
     # At a finite evaluation limit, a trial probe can differ from the returned
     # parameters. Associate diagnostics with the parameters and curve we save.
@@ -1505,6 +1542,8 @@ def main():
             plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=ratesmc_xy,
                                out_dir=run_dir)
     except Exception as exc:
+        if is_scratch_error(exc):
+            raise
         print(f"\nWARNING: Could not compute/plot reaction rate: {exc!r}")
 
     # ── Write shared output file (flock-protected) and save .npz ─────────────
@@ -1519,5 +1558,19 @@ def main():
     checkpoint_clear(checkpoint_path, checkpoint_key)
 
 
+def cli() -> int:
+    """Run main(); a full or over-quota disk ends the fit with EXIT_SCRATCH."""
+    try:
+        main()
+    except Exception as exc:
+        if not is_scratch_error(exc):
+            raise
+        print(f"\nERROR: the working disk is full or over quota ({exc}).\n"
+              f"The fit stopped; its checkpoint is kept, so a new start resumes it.",
+              flush=True)
+        return EXIT_SCRATCH
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(cli())

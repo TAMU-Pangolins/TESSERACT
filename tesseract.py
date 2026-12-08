@@ -727,8 +727,12 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 3 — [talys]
 # ─────────────────────────────────────────────────────────────────────────────
+# talys_opt_with_unc.EXIT_SCRATCH (not imported: that module loads matplotlib)
+_EXIT_SCRATCH = 75
+
+
 def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
-                    run_idx: int = None, no_overwrite: bool = False) -> None:
+                    run_idx: int = None, no_overwrite: bool = False) -> list:
     """
     Invoke talys_opt_with_unc.py once for every file in *exp_files*,
     overwriting any existing results .npz. If run_idx is given, only
@@ -739,6 +743,9 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
     listing every missing .npz, rather than fitting them.
 
     exp_files : list of Path — the integrated XS files to fit
+
+    A fit that fails does not stop the others. Returns the failed fits as
+    (file name, exit status) pairs; main() exits non-zero when there are any.
     """
     if run_idx is not None:
         exp_files = [f for f in exp_files if re.search(rf'_run{run_idx}(\D|$)', f.stem)]
@@ -755,6 +762,7 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
 
     n_skipped = 0
     missing   = []
+    failed    = []
     for exp_file in exp_files:
         npz = _talys_npz_path(exp_file, out_root=talys_out_dir)
 
@@ -775,7 +783,9 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
         result = subprocess.run(cmd)
         if result.returncode != 0:
             # Log and continue — one failed fit should not abort the whole loop
-            print(f"[talys] WARNING: optimisation failed for {exp_file.name}.", flush=True)
+            print(f"[talys] WARNING: optimisation failed for {exp_file.name} "
+                  f"(exit status {result.returncode}).", flush=True)
+            failed.append((exp_file.name, result.returncode))
 
     if missing:
         sys.exit(
@@ -784,6 +794,14 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
         )
     if n_skipped:
         print(f"[talys] {n_skipped}/{len(exp_files)} file(s) preserved (no_overwrite) — not re-fit.")
+    return failed
+
+
+def _talys_exit_status(failed: list) -> int:
+    """Exit status for failed fits: _EXIT_SCRATCH if any stopped on a full disk."""
+    if not failed:
+        return 0
+    return _EXIT_SCRATCH if any(code == _EXIT_SCRATCH for _, code in failed) else 1
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -876,6 +894,8 @@ def main():
         print("No pipeline sections found — nothing to run.")
         return
 
+    talys_failed = []
+
     # ── Step 1: [resonance] ───────────────────────────────────────────────────
     if has_resonance:
         _banner("resonance", "start")
@@ -964,8 +984,8 @@ def main():
                 exp_files = [Path(exp_tmpl)]
 
         _banner("talys", "start")
-        step3_talys_opt(talys, exp_files, args.input, run_idx=run_idx,
-                       no_overwrite='talys' in no_overwrite_stages)
+        talys_failed = step3_talys_opt(talys, exp_files, args.input, run_idx=run_idx,
+                                       no_overwrite='talys' in no_overwrite_stages)
         _banner("talys", "end")
 
     if ratesmc_thread is not None:
@@ -974,6 +994,17 @@ def main():
         ratesmc_thread.join()
         if ratesmc_error:
             raise ratesmc_error[0]
+
+    if talys_failed:
+        status = _talys_exit_status(talys_failed)
+        print(f"[talys] {len(talys_failed)} fit(s) did not finish:\n"
+              + "\n".join(f"  {name} (exit status {code})" for name, code in talys_failed),
+              flush=True)
+        if status == _EXIT_SCRATCH:
+            print("[talys] A full or over-quota disk stopped the fit; its checkpoint is kept. "
+                  f"Exiting with status {status} so Condor starts the job again.", flush=True)
+        print("Pipeline finished with failed fits.")
+        sys.exit(status)
 
     print("Pipeline complete.")
 

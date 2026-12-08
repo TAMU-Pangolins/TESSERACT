@@ -165,6 +165,25 @@ an evicted fit resumes from its own best point only; a finished fit removes
 its entry. `talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and
 prints the output it finds.
 
+A fit that fails ends with a non-zero exit status, which `tesseract.py`
+passes on after the other fits of the run (`Pipeline finished with failed
+fits.`):
+
+| Status | Cause | Checkpoint |
+|---|---|---|
+| 75 | The disk TALYS works on (the job's scratch directory, `TMPDIR`) is full or over quota. This is not scored as a failed parameter point: the fit stops. | kept |
+| 3 (fit script), 1 (`tesseract.py`) | TALYS fails at the best-fit parameters for another reason. | removed |
+
+A checkpoint only helps when the job starts again. Condor restarts an
+evicted job by itself, but not one that exited; to restart the jobs a full
+disk stopped, add to the condor submit file
+
+```
+on_exit_remove = (ExitBySignal =?= True) || (ExitCode =!= 75) || (NumJobStarts >= 20)
+```
+
+(`NumJobStarts` counts evictions as well).
+
 ## Templates
 
 The 64 templates in `input/` are in the current RatesMC format (that of

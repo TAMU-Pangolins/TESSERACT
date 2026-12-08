@@ -1,6 +1,7 @@
 import os
 import contextlib
 import io
+import errno
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +11,7 @@ from unittest.mock import patch
 import numpy as np
 
 import talys_opt_with_unc as topt
+import tesseract
 
 
 class _OptParam:
@@ -327,9 +329,11 @@ class CheckpointTest(unittest.TestCase):
                         patch.object(topt, "run_talys_get_xs", return_value=None) as xs, \
                         patch.object(topt, "run_talys_get_rate") as rate, \
                         patch.object(topt, "save_results") as save, \
-                        contextlib.redirect_stdout(io.StringIO()):
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaises(SystemExit) as stop:
                     topt.main()
 
+                self.assertEqual(stop.exception.code, topt.EXIT_FIT_FAILED)
                 optimize.assert_called_once()
                 xs.assert_called_once()
                 rate.assert_not_called()
@@ -424,6 +428,160 @@ class FitRecordDedupTest(unittest.TestCase):
             self.assertEqual([r["params"]["rvadjust_a"] for r in g], [1.3, 1.2])  # newest kept
             self.assertEqual(len(ratio.parse_talys_rate_records(path)), 2)
             self.assertEqual(len(results.parse_talys_opt_out(str(path))), 2)
+
+
+# ── A failed fit must reach Condor as a non-zero exit status ──────────────
+# A full or over-quota scratch disk stops the fit (it is not scored as a bad
+# parameter point), keeps the checkpoint and exits with EXIT_SCRATCH, which
+# tesseract.py passes on so that Condor starts the job again.
+
+def _completed(returncode, stdout="", stderr=""):
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class RunTalysTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.inp = Path(self.tmp.name) / "talys.inp"
+        self.inp.write_text("projectile a\n")
+
+    def run_talys(self, **kw):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return topt.run_talys(self.tmp.name, str(self.inp), **kw)
+
+    def test_full_disk_message_from_talys_raises(self):
+        for message in ("Fortran runtime error: Cannot open file 'ecis.incin': "
+                        "No space left on device",
+                        "write error: Disk quota exceeded"):
+            with self.subTest(message=message), \
+                    patch.object(topt.subprocess, "run", return_value=_completed(2, stdout=message)):
+                with self.assertRaises(topt.ScratchSpaceError):
+                    self.run_talys()
+
+    def test_full_disk_oserror_raises(self):
+        for code in (errno.ENOSPC, errno.EDQUOT):
+            with self.subTest(errno=code), \
+                    patch.object(topt.subprocess, "run", side_effect=OSError(code, "full")):
+                with self.assertRaises(topt.ScratchSpaceError):
+                    self.run_talys()
+
+    def test_other_failures_still_return_false(self):
+        with patch.object(topt.subprocess, "run",
+                          return_value=_completed(1, stdout="Fortran runtime error: bad input")):
+            self.assertFalse(self.run_talys())
+        with patch.object(topt.subprocess, "run", side_effect=OSError(errno.EACCES, "denied")):
+            self.assertFalse(self.run_talys())
+
+    def test_success_returns_true(self):
+        with patch.object(topt.subprocess, "run", return_value=_completed(0)):
+            self.assertTrue(self.run_talys())
+
+
+class ObjectiveTest(unittest.TestCase):
+    def make(self):
+        cfg = {"opt_params": [_OptParam()], "script": {"debug_every": "0"}}
+        x = np.array([1.0, 2.0])
+        return topt.make_objective(cfg, x, np.array([1.0, 1.0]), np.zeros(2),
+                                   np.ones(2, dtype=bool))
+
+    def test_failed_talys_run_is_still_a_penalty(self):
+        obj = self.make()
+        with patch.object(topt, "run_talys_get_xs", return_value=None):
+            self.assertEqual(obj(np.array([1.0])), topt.BIG)
+
+    def test_full_disk_is_not_scored_as_a_penalty(self):
+        obj = self.make()
+        with patch.object(topt, "run_talys_get_xs",
+                          side_effect=topt.ScratchSpaceError("full")):
+            with self.assertRaises(topt.ScratchSpaceError):
+                obj(np.array([1.0]))
+            with self.assertRaises(topt.ScratchSpaceError):
+                obj.residuals(np.array([1.0]))
+
+
+class FitScriptExitTest(unittest.TestCase):
+    """talys_opt_with_unc.main()/cli() with the optimiser and TALYS mocked."""
+
+    def run_fit(self, root, xs, rate=(None, None)):
+        data = root / "fit_dE_0.2_run0.csv"
+        data.write_text("# E,sigma| dE=0.2\n2.0,1.0\n2.2,2.0\n")
+        (root / "RUN_0").mkdir(exist_ok=True)
+        checkpoint = str(root / "RUN_0" / "checkpoint.json")
+        entry = {"params": [1.1], "param_names": ["p1"], "loss": 1.0, "nfev": 3,
+                 "timestamp": "t"}
+        topt.checkpoint_save(checkpoint, data.stem, entry)
+        cfg = {"opt_params": [_OptParam()],
+               "script": {"exp_file": str(data), "talys_output_dir": str(root),
+                          "talys_points_per_bin": "1"}}
+        result = SimpleNamespace(x=np.array([1.1]), fun=1.0)
+        xs_kw = {"side_effect": xs} if isinstance(xs, BaseException) else {"return_value": xs}
+        with patch("sys.argv", ["talys_opt_with_unc.py"]), \
+                patch.object(topt, "load_config", return_value=cfg), \
+                patch.object(topt, "minimize", return_value=result), \
+                patch.object(topt, "run_talys_get_xs", **xs_kw), \
+                patch.object(topt, "run_talys_get_rate", side_effect=rate) as rate_mock, \
+                patch.object(topt, "save_results") as save, \
+                patch.object(topt, "write_optimization_output"), \
+                patch.object(topt, "plot_best_fit_xs"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                status = topt.cli()
+            except SystemExit as exc:
+                status = exc.code
+        kept = topt.checkpoint_load(checkpoint, data.stem, ["p1"])
+        return status, kept, save, rate_mock
+
+    def test_full_disk_at_best_fit_exits_scratch_and_keeps_checkpoint(self):
+        with tempfile.TemporaryDirectory() as d:
+            status, kept, save, _ = self.run_fit(
+                Path(d), OSError(errno.ENOSPC, "No space left on device"))
+            self.assertEqual(status, topt.EXIT_SCRATCH)
+            self.assertIsNotNone(kept)
+            save.assert_not_called()
+
+    def test_full_disk_at_best_fit_rate_exits_scratch(self):
+        with tempfile.TemporaryDirectory() as d:
+            status, kept, save, _ = self.run_fit(
+                Path(d), (np.array([2.0, 2.2]), np.array([1.0, 2.0])),
+                rate=topt.ScratchSpaceError("full"))
+            self.assertEqual(status, topt.EXIT_SCRATCH)
+            self.assertIsNotNone(kept)
+            save.assert_not_called()
+
+    def test_talys_failure_at_best_fit_exits_fit_failed(self):
+        with tempfile.TemporaryDirectory() as d:
+            status, kept, save, rate = self.run_fit(Path(d), None)
+            self.assertEqual(status, topt.EXIT_FIT_FAILED)
+            self.assertIsNone(kept)          # not resumed at the failing parameters
+            save.assert_not_called()
+            rate.assert_not_called()
+
+    def test_other_errors_are_not_turned_into_scratch(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                self.run_fit(Path(d), ValueError("bug"))
+
+
+class TesseractStep3Test(unittest.TestCase):
+    def test_exit_status_constant_matches_the_fit_script(self):
+        self.assertEqual(tesseract._EXIT_SCRATCH, topt.EXIT_SCRATCH)
+
+    def test_failed_fits_are_returned_and_the_loop_goes_on(self):
+        files = [Path(f"/x/r_integrated_xs_dE_{dE}_run0.csv") for dE in ("0.1", "0.2", "0.3")]
+        codes = iter([topt.EXIT_SCRATCH, 0, topt.EXIT_FIT_FAILED])
+        with patch.object(tesseract.subprocess, "run",
+                          side_effect=lambda cmd: SimpleNamespace(returncode=next(codes))) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            failed = tesseract.step3_talys_opt({"talys_output_dir": "/tmp/none"}, files, "in")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(failed, [(files[0].name, topt.EXIT_SCRATCH),
+                                  (files[2].name, topt.EXIT_FIT_FAILED)])
+
+    def test_exit_status_prefers_scratch_so_condor_retries(self):
+        self.assertEqual(tesseract._talys_exit_status([]), 0)
+        self.assertEqual(tesseract._talys_exit_status([("a", 3)]), 1)
+        self.assertEqual(tesseract._talys_exit_status([("a", 3), ("b", 75)]), 75)
 
 
 if __name__ == "__main__":
