@@ -584,5 +584,127 @@ class TesseractStep3Test(unittest.TestCase):
         self.assertEqual(tesseract._talys_exit_status([("a", 3), ("b", 75)]), 75)
 
 
+
+# ── The last least-squares Jacobian in the checkpoint ─────────────────────
+# An evicted least-squares fit resumes at the checkpoint's Jacobian point and
+# does not repeat the 1 + N_opt TALYS runs of that Jacobian.
+
+class _Evicted(Exception):
+    pass
+
+
+class _FakeTalys:
+    """Cross section exp(p1 * E + p2) on the data grid; records every call."""
+
+    def __init__(self, x, evict_at=None):
+        self.x, self.evict_at, self.calls = x, evict_at, []
+
+    def __call__(self, params, cfg):
+        params = np.asarray(params, dtype=float)
+        if self.evict_at is not None and len(self.calls) + 1 == self.evict_at:
+            raise _Evicted()
+        self.calls.append(params.copy())
+        return self.x, np.exp(params[0] * self.x + params[1])
+
+
+class LsqJacobianCheckpointTest(unittest.TestCase):
+    X = np.linspace(1.0, 3.0, 12)
+
+    def cfg(self):
+        return {"opt_params": [_OptParam("p1", 1.0, 0.0, 3.0), _OptParam("p2", 0.0, -2.0, 2.0)],
+                "script": {"debug_every": "0", "maxiter": "60", "xtol": "1e-10",
+                           "ftol": "1e-10", "prior_rel_std": "0"}}
+
+    def make(self, cfg, y_exp, checkpoint=None):
+        return topt.make_objective(cfg, self.X, y_exp, np.zeros_like(y_exp),
+                                   np.ones_like(y_exp, dtype=bool),
+                                   checkpoint_path=checkpoint, checkpoint_key="fit")
+
+    def fit(self, fake, y_exp, checkpoint=None, resume=None, seed=None):
+        cfg = self.cfg()
+        obj = self.make(cfg, y_exp, checkpoint)
+        if seed is not None:
+            obj.seed_best(*seed)
+        x0 = np.array([1.0, 0.0])
+        with patch.object(topt, "run_talys_get_xs", side_effect=fake), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return topt.run_least_squares(obj, x0, cfg, checkpoint_path=checkpoint,
+                                          checkpoint_key="fit", resume=resume)
+
+    def y_exp(self, p1=1.3, p2=0.4):
+        return np.exp(p1 * self.X + p2)
+
+    def evicted_checkpoint(self, d, y_exp):
+        path = str(Path(d) / "checkpoint.json")
+        with self.assertRaises(_Evicted):
+            self.fit(_FakeTalys(self.X, evict_at=6), y_exp, checkpoint=path)
+        return path, topt.checkpoint_load(path, "fit", ["p1", "p2"])
+
+    def test_resumed_fit_skips_the_saved_jacobian_and_ends_at_the_same_point(self):
+        y = self.y_exp()
+        full = self.fit(_FakeTalys(self.X), y)
+        with tempfile.TemporaryDirectory() as d:
+            path, ckpt = self.evicted_checkpoint(d, y)
+            self.assertIn("lsq", ckpt)
+            x_saved = np.asarray(ckpt["lsq"]["x"])
+            fake = _FakeTalys(self.X)
+            resumed = self.fit(fake, y, checkpoint=path, resume=ckpt["lsq"],
+                               seed=(ckpt["loss"], np.asarray(ckpt["params"])))
+        # neither the saved point nor its finite-difference probes are run again
+        self.assertFalse(any(np.array_equal(p, x_saved) for p in fake.calls))
+        steps = 1e-2 * np.maximum(np.abs(x_saved), 1.0)
+        probes = [x_saved + np.eye(2)[i] * steps[i] for i in range(2)]
+        self.assertFalse(any(np.allclose(p, q, rtol=0, atol=1e-15)
+                             for p in fake.calls for q in probes))
+        np.testing.assert_allclose(resumed.x, full.x, rtol=1e-6)
+        np.testing.assert_allclose(resumed.x, [1.3, 0.4], rtol=1e-6)
+
+    def test_jacobian_for_other_residuals_is_recomputed(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, ckpt = self.evicted_checkpoint(d, self.y_exp())
+            fake = _FakeTalys(self.X)
+            other = self.y_exp(p1=1.1)          # different data, different fingerprint
+            self.fit(fake, other, checkpoint=path, resume=ckpt["lsq"])
+        np.testing.assert_array_equal(fake.calls[0], [1.0, 0.0])   # starts at x0 as before
+
+    def test_changed_diff_step_or_bad_record_is_not_used(self):
+        cfg = self.cfg()
+        obj = self.make(cfg, self.y_exp())
+        good = {"x": [1.0, 0.0], "r": [0.0] * obj.n_resid, "J": [[0.0, 0.0]] * obj.n_resid,
+                "diff_step": 1e-2, "fingerprint": obj.fingerprint}
+        lo, hi = np.array([0.0, -2.0]), np.array([3.0, 2.0])
+        self.assertIsNotNone(topt._lsq_resume_record(good, obj, 2, lo, hi, 1e-2))
+        for bad in ({**good, "diff_step": 1e-3}, {**good, "x": [5.0, 0.0]},
+                    {**good, "J": [[0.0]] * obj.n_resid}, {**good, "fingerprint": "x"},
+                    {**good, "r": [float("nan")] * obj.n_resid}, {"x": [1.0, 0.0]}, None):
+            with self.subTest(bad=str(bad)[:40]):
+                self.assertIsNone(topt._lsq_resume_record(bad, obj, 2, lo, hi, 1e-2))
+
+    def test_fingerprint_follows_the_data(self):
+        cfg = self.cfg()
+        a = self.make(cfg, self.y_exp()).fingerprint
+        self.assertEqual(a, self.make(cfg, self.y_exp()).fingerprint)
+        self.assertNotEqual(a, self.make(cfg, self.y_exp(p2=0.5)).fingerprint)
+
+    def test_best_point_save_keeps_the_jacobian(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "checkpoint.json")
+            topt.checkpoint_update(path, "fit", {"lsq": {"x": [1.0]}, "loss": 9.0})
+            topt.checkpoint_update(path, "fit", {"params": [1.0], "param_names": ["p1"],
+                                                 "loss": 2.0})
+            entry = topt.checkpoint_load(path, "fit", ["p1"])
+        self.assertEqual(entry["lsq"], {"x": [1.0]})
+        self.assertEqual(entry["loss"], 2.0)
+
+    def test_seeded_best_loss_is_not_overwritten_by_a_worse_point(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d) / "checkpoint.json")
+            obj = self.make(self.cfg(), self.y_exp(), checkpoint=path)
+            obj.seed_best(1e-12, np.array([1.3, 0.4]))
+            with patch.object(topt, "run_talys_get_xs", side_effect=_FakeTalys(self.X)):
+                obj(np.array([1.0, 0.0]))
+            self.assertFalse(Path(path).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

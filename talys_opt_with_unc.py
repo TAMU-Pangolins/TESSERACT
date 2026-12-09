@@ -621,6 +621,14 @@ def checkpoint_save(path: str, key: str, entry: dict) -> None:
     _checkpoint_rmw(path, lambda data: data.__setitem__(key, entry))
 
 
+def checkpoint_update(path: str, key: str, fields: dict) -> None:
+    """Merge `fields` into this fit's entry; its other fields (the Jacobian) stay."""
+    def merge(data):
+        entry = data.get(key)
+        data[key] = {**(entry if isinstance(entry, dict) else {}), **fields}
+    _checkpoint_rmw(path, merge)
+
+
 def checkpoint_clear(path: str, key: str) -> None:
     if os.path.exists(path):
         _checkpoint_rmw(path, lambda data: data.pop(key, None))
@@ -701,6 +709,25 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     state = {'count': 0, 'best': (np.inf, None), 'best_parts': None}
     lock  = threading.Lock()
 
+    # Fingerprint of what the residuals depend on besides the parameters
+    # (data, errors, fit window, prior, TALYS energy grid and fixed keywords,
+    # parameter set). A checkpoint written under anything else is not used
+    # to skip TALYS runs or to set the best loss.
+    import hashlib
+    digest = hashlib.sha256()
+    talys_grid = cfg.get('_talys_E_cm')
+    exp_to_lab = cfg.get('_exp_to_lab')
+    for arr in (x_exp, y_exp, sigma_ln, mask, X0,
+                prior_sigma if prior_sigma is not None else (),
+                bin_weights if bin_weights is not None else (),
+                talys_grid if talys_grid is not None else (),
+                [exp_to_lab if exp_to_lab is not None else 1.0]):
+        digest.update(np.ascontiguousarray(np.asarray(arr, dtype=float)).tobytes())
+        digest.update(b"|")
+    digest.update(repr(sorted((cfg.get('talys_fixed') or {}).items())).encode())
+    digest.update(repr([(op.name, op.lo, op.hi) for op in opt_params]).encode())
+    fingerprint = digest.hexdigest()[:16]
+
     def _residual_statistics(params, y_t):
         # ── Log-space chi-square, as residuals ───────────────────────────────
         # sum(r_data**2) = chi2; NOT divided by dof, so chi2 + prior is the
@@ -764,12 +791,13 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                 state['best'] = (total, params.copy())
                 state['best_parts'] = parts.copy()
                 if checkpoint_path:
-                    checkpoint_save(checkpoint_path, checkpoint_key or "fit", {
+                    checkpoint_update(checkpoint_path, checkpoint_key or "fit", {
                         'params': params.tolist(),
                         'param_names': [op.name for op in opt_params],
                         'loss':   total,
                         'nfev':   state['count'],
                         'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        'fingerprint': fingerprint,
                     })
             best_val = state['best'][0]
 
@@ -810,16 +838,50 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
             values = talys_bin_average(values, bin_weights)
         return _residual_statistics(np.asarray(params, dtype=float), values)[2]
 
-    objective.statistics = statistics
-    objective.residuals = residuals
-    objective.state     = state
+    def seed_best(total: float, params) -> None:
+        """Start the best-point record at a loss known from the checkpoint, so a
+        resumed fit only overwrites the checkpoint with a better point."""
+        with lock:
+            if total < state['best'][0]:
+                state['best'] = (float(total), np.asarray(params, dtype=float).copy())
+
+    objective.statistics  = statistics
+    objective.residuals   = residuals
+    objective.state       = state
+    objective.fingerprint = fingerprint
+    objective.n_resid     = n_resid
+    objective.seed_best   = seed_best
     return objective
+
+
+def _lsq_resume_record(record, obj, n_params: int, lo, hi, diff_step: float):
+    """The checkpoint's last Jacobian as arrays, or None if it does not apply.
+
+    It applies when it was written for the same residuals (fingerprint), the
+    same finite-difference step and shapes, and its point is inside the bounds.
+    """
+    if not isinstance(record, dict) or record.get('fingerprint') != obj.fingerprint:
+        return None
+    try:
+        x = np.asarray(record['x'], dtype=float)
+        r = np.asarray(record['r'], dtype=float)
+        J = np.asarray(record['J'], dtype=float)
+        step = float(record['diff_step'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (step != diff_step or x.shape != (n_params,) or r.shape != (obj.n_resid,)
+            or J.shape != (obj.n_resid, n_params)
+            or not (np.all(np.isfinite(x)) and np.all(np.isfinite(r)) and np.all(np.isfinite(J)))
+            or np.any(x < lo) or np.any(x > hi)):
+        return None
+    return {'x': x, 'r': r, 'J': J, 'f_used': False, 'J_used': False}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Least-squares optimiser  (method = least_squares)
 # ─────────────────────────────────────────────────────────────────────────────
-def run_least_squares(obj, x0: np.ndarray, cfg: dict):
+def run_least_squares(obj, x0: np.ndarray, cfg: dict, checkpoint_path: str = None,
+                      checkpoint_key: str = None, resume: dict = None):
     """
     Minimise chi2 + prior with scipy.optimize.least_squares.
 
@@ -841,6 +903,12 @@ def run_least_squares(obj, x0: np.ndarray, cfg: dict):
     so that its N_opt TALYS runs can go to a thread pool.  Threads are enough
     because each TALYS run is a separate process in its own scratch dir.
 
+    Each Jacobian, with the point and residuals it was taken at, is written to
+    this fit's checkpoint entry (field 'lsq'). `resume` is that field from the
+    checkpoint of an evicted run: when it applies (_lsq_resume_record), the fit
+    restarts at its point and the solver's first residual and Jacobian come
+    from it, so a resumed fit does not repeat those 1 + N_opt TALYS runs.
+
     Returns a scipy OptimizeResult with the fields main() expects:
         x, fun (scalar loss), success, message, nfev (total TALYS runs).
     """
@@ -861,17 +929,36 @@ def run_least_squares(obj, x0: np.ndarray, cfg: dict):
 
     x0 = np.clip(np.asarray(x0, dtype=float), lo, hi)   # solver needs a feasible start
 
+    reuse = _lsq_resume_record(resume, obj, len(opt_params), lo, hi, diff_step)
+    if reuse is not None:
+        x0 = reuse['x'].copy()
+        print(f"[lsq] resuming with the checkpoint's Jacobian (loss "
+              f"{float(np.sum(reuse['r'] ** 2)):.4e}); skipping {1 + len(opt_params)} "
+              f"TALYS run(s)", flush=True)
+    elif resume is not None:
+        print("[lsq] the checkpoint's Jacobian does not match this fit; recomputing it",
+              flush=True)
+
     # Remember the last residual so jac() can reuse it (saves one TALYS run
     # per iteration: scipy always calls fun(x) before jac(x) at the same x).
     last = {'x': None, 'r': None}
 
     def fun(x):
-        r = obj.residuals(x)
+        x = np.asarray(x, dtype=float)
+        if reuse is not None and not reuse['f_used'] and np.array_equal(x, reuse['x']):
+            reuse['f_used'] = True
+            r = reuse['r'].copy()
+            obj.seed_best(float(np.sum(r ** 2)), x)
+        else:
+            r = obj.residuals(x)
         last['x'], last['r'] = np.array(x, dtype=float), r
         return r
 
     def jac(x):
         x = np.asarray(x, dtype=float)
+        if reuse is not None and not reuse['J_used'] and np.array_equal(x, reuse['x']):
+            reuse['J_used'] = True
+            return reuse['J'].copy()
         r0 = last['r'] if (last['x'] is not None and np.array_equal(last['x'], x)) else fun(x)
 
         steps = diff_step * np.maximum(np.abs(x), 1.0)
@@ -891,6 +978,13 @@ def run_least_squares(obj, x0: np.ndarray, cfg: dict):
         J = np.empty((len(r0), len(x)))
         for i in range(len(x)):
             J[:, i] = (r_shift[i] - r0) / steps[i]
+
+        if checkpoint_path:
+            checkpoint_update(checkpoint_path, checkpoint_key or "fit", {'lsq': {
+                'x': x.tolist(), 'r': np.asarray(r0, dtype=float).tolist(), 'J': J.tolist(),
+                'diff_step': diff_step, 'fingerprint': obj.fingerprint,
+                'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }})
 
         best_loss, _ = obj.state['best']
         vals = "  ".join(f"{op.name}={x[i]:.4g}" for i, op in enumerate(opt_params))
@@ -1475,6 +1569,10 @@ def main():
 
     obj = make_objective(cfg, x_exp, y_exp, y_err, mask,
                          checkpoint_path=checkpoint_path, checkpoint_key=checkpoint_key)
+    # A checkpoint written for these same residuals: its best loss stands, so
+    # the resumed fit only replaces it with a better point.
+    if ckpt and ckpt.get('fingerprint') == obj.fingerprint:
+        obj.seed_best(float(ckpt['loss']), np.asarray(ckpt['params'], dtype=float))
 
     print(f"\nOptimising {len(opt_params)} parameter(s):")
     for op in opt_params:
@@ -1490,7 +1588,9 @@ def main():
         print(f"loss={best_loss:.4e}  {vals}", flush=True)
 
     if method.lower() in _LSQ_METHODS:
-        res = run_least_squares(obj, X0, cfg)
+        res = run_least_squares(obj, X0, cfg, checkpoint_path=checkpoint_path,
+                                checkpoint_key=checkpoint_key,
+                                resume=ckpt.get('lsq') if ckpt else None)
     else:
         res = minimize(obj, X0, method=method, options=options, callback=callback)
 

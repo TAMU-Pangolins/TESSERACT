@@ -162,7 +162,13 @@ defaults are already low.) These values are guidance from the development invest
 
 `RUN_j/checkpoint.json` holds one entry per fit (keyed by the data file), so
 an evicted fit resumes from its own best point only; a finished fit removes
-its entry. `talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and
+its entry. With `method = least_squares` the entry also keeps the last
+Jacobian with the point and residuals it was taken at. An evicted fit
+resumes at that point and starts from that Jacobian, instead of spending
+1 + N_opt TALYS runs (the residual and one run per parameter) recomputing
+it. The Jacobian and the best loss are reused only if the data, errors,
+fit window, prior, TALYS grid and fixed keywords, parameter set and
+`lsq_diff_step` are unchanged; otherwise the fit recomputes them. `talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and
 prints the output it finds.
 
 A fit that fails ends with a non-zero exit status, which `tesseract.py`
