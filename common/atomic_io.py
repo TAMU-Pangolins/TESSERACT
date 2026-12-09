@@ -12,6 +12,9 @@ and any failure raises.
 from __future__ import annotations
 
 import os
+import signal
+import socket
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -48,7 +51,9 @@ def atomic_open(path, mode: str = "wb", verify: Optional[Callable[[Path], None]]
     temporary file is removed and *path* is untouched.
     """
     path = Path(path)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # Unique per host, process and thread (/data is NFS, shared by every node).
+    tmp = path.with_name(f".{path.name}.{socket.gethostname()}.{os.getpid()}."
+                         f"{threading.get_ident()}.tmp")
     try:
         with open(tmp, mode, **kwargs) as fh:
             yield fh
@@ -71,13 +76,22 @@ def atomic_open(path, mode: str = "wb", verify: Optional[Callable[[Path], None]]
         raise OutputWriteError(f"{path} changed size during the rename ({size} bytes written).")
 
 
+def exit_on_sigterm() -> None:
+    """Turn SIGTERM (condor eviction/removal) into SystemExit in the main thread,
+    so atomic_open's cleanup (and every other finally) runs."""
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, handler)
+
+
 def npz_is_complete(path, required_keys: Optional[Iterable[str]] = None) -> bool:
     """True if *path* is a non-empty, readable .npz holding every key in *required_keys*."""
     path = Path(path)
     try:
         if not path.is_file() or path.stat().st_size == 0:
             return False
-        with np.load(path, allow_pickle=True) as data:
+        # Open the file here: np.load leaks its own handle when the archive is bad.
+        with open(path, "rb") as fh, np.load(fh, allow_pickle=True) as data:
             names = set(data.files)
             missing = set(required_keys or ()) - names
             if missing:
@@ -85,7 +99,9 @@ def npz_is_complete(path, required_keys: Optional[Iterable[str]] = None) -> bool
             for name in names:   # decompress every member: catches a truncated archive
                 data[name]
         return True
-    except Exception:
+    except OSError:
+        raise            # I/O error (EIO, ESTALE, EACCES): not evidence that the file is incomplete
+    except Exception:    # EOFError, BadZipFile, ValueError, UnpicklingError: damaged or empty
         return False
 
 
@@ -119,6 +135,8 @@ def table_is_complete(path, delimiter: str = ",") -> bool:
             return False
         table = np.loadtxt(path, delimiter=delimiter, ndmin=2)
         return table.shape[0] > 0 and table.shape[1] > 0
+    except OSError:
+        raise
     except Exception:
         return False
 

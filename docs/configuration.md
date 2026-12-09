@@ -15,6 +15,13 @@ outputs must already exist:
 Resonance, integration, and TALYS steps reuse existing outputs, run by run. RatesMC reuses only outputs with valid rate rows. Use fresh output locations when changing inputs; cached output validity does not establish that it matches changed inputs.
 `--run-idx j` processes a single run (e.g. `$(Process)` in a condor job).
 
+Outputs are written to a temporary file and renamed into place, so an
+interrupted job never leaves a partial file under the final name. A TALYS
+fit is reused only if its `.npz` reads back complete; an empty or truncated
+one is renamed `*.incomplete` and the fit is redone. Exit status: 0 when
+every step succeeded; 3 when every step ran but one or more `[talys]` fits
+failed (the other fits still run); 1 for any other error.
+
 ## [basics]
 
 | Key | Default | Meaning |
@@ -393,7 +400,8 @@ defaults are already low.) These values are guidance from the development invest
 
 `RUN_j/checkpoint.json` holds one entry per fit (keyed by the data file), so
 an evicted fit resumes from its own best point only; a finished fit removes
-its entry. `talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and
+its entry. The npz records `resumed_from_checkpoint` and `checkpoint_nfev`
+(evaluations done before the resume, 0 for a fresh start). `talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and
 prints the output it finds.
 
 ## Templates

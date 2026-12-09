@@ -19,7 +19,8 @@ Rules:
       safe for nohup / background execution. Outputs are written atomically
       (temporary file + rename); [integration] tables and [talys] npz files
       must also read back complete, otherwise they are redone. A failed fit
-      makes the pipeline exit non-zero after the remaining fits have run.
+      makes the pipeline exit with status 3 (EXIT_FIT_FAILED) after the
+      remaining fits have run; any other error exits with status 1.
   • [ratesmc] is the one exception: nothing downstream ([integration]/
       [talys]) reads RatesMC's own output, so if the RatesMC executable
       can't be resolved this step is skipped with a warning instead of
@@ -158,6 +159,10 @@ def _integrated_output_paths(reaction: str, dE_list: list, tag: str, runs: int,
             )
     return paths
 
+
+# Exit status when every step ran but one or more [talys] fits failed (the
+# fitter exited non-zero or left no complete npz); other errors exit 1.
+EXIT_FIT_FAILED = 3
 
 # Keys every fit npz has (save_results in talys_opt_with_unc.py); a file
 # without them is not a completed fit. y_xs_binned (added 2026-10-29) is not
@@ -1084,8 +1089,9 @@ def main():
             raise ratesmc_error[0]
 
     if talys_failed:
-        sys.exit(f"[talys] {len(talys_failed)} fit(s) failed: {', '.join(talys_failed)}. "
-                 "Pipeline incomplete.")
+        print(f"[talys] {len(talys_failed)} fit(s) failed: {', '.join(talys_failed)}. "
+              "Pipeline incomplete.", file=sys.stderr, flush=True)
+        sys.exit(EXIT_FIT_FAILED)
     print("Pipeline complete.")
 
 

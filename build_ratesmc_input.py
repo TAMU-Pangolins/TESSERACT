@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
-from common.atomic_io import atomic_open
+from common.atomic_io import atomic_open, exit_on_sigterm
 from nucres.generator import HFBSamplerConfig, synthesize_sigma_from_hfb
 from nucres.physics import MASS_PROTON
 from nucres.ratesmc_export import (
@@ -1154,14 +1154,6 @@ def build_ratesmc_input(args) -> None:
               f"theta^2 >= {opts.int_theta2_min:g}, lowest {opts.int_lowest_n}): "
               f"Int = 1 for {n_int} of {len(rows)} resonances.")
     header_line = resonant_header_line(widths, opts)
-    inject_rows(
-        template_path,
-        output_path,
-        rows,
-        header_line=header_line,
-        n_random_samples=args.n_random_samples,
-        clear_upper_limits=not getattr(args, "keep_upper_limits", False),
-    )
     count = len(rows)
     if generated.metadata.get("n_exit_forbidden"):
         print(
@@ -1178,7 +1170,6 @@ def build_ratesmc_input(args) -> None:
             f"channel cannot form ({dropped}{more}); expected levels removed: "
             f"{generated.metadata['expected_levels_dropped']:.1f}"
         )
-    print(f"Wrote RatesMC.in with {count} resonances to {output_path}")
     if count == 0:
         print(
             "No resonances generated; check binning widths (E-min, E-max, delta-E) and related inputs."
@@ -1288,6 +1279,16 @@ def build_ratesmc_input(args) -> None:
     with atomic_open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(implicit_meta, fh, indent=2, sort_keys=True, default=str)
     print(f"Wrote implicit-value metadata to {meta_path}")
+    # The .in is written last: tesseract.py skips a run whose .in exists.
+    inject_rows(
+        template_path,
+        output_path,
+        rows,
+        header_line=header_line,
+        n_random_samples=args.n_random_samples,
+        clear_upper_limits=not getattr(args, "keep_upper_limits", False),
+    )
+    print(f"Wrote RatesMC.in with {count} resonances to {output_path}")
     if level_density.get("hfb_A_mismatch") or level_density.get("hfb_Z_mismatch"):
         print(
             f"[warning] HFB level-density file header (Z={level_density['hfb_header_Z']}, "
@@ -1817,4 +1818,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    exit_on_sigterm()
     main()

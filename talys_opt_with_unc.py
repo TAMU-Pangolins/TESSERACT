@@ -42,7 +42,7 @@ from scipy.optimize import minimize
 
 from nucres.ratesmc_output import read_ratesmc_out
 from nucres.read_qvals import atomic_mass_u
-from common.atomic_io import atomic_savez
+from common.atomic_io import atomic_savez, exit_on_sigterm
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Keys in [talys] that are consumed by this script but NOT written to talys.inp.
@@ -1858,6 +1858,8 @@ def main():
     except Exception as exc:
         ckpt = None
         print(f"[checkpoint] WARNING: could not load checkpoint ({exc}), starting from x0.", flush=True)
+    resume_info = {'resumed_from_checkpoint': bool(ckpt),
+                   'checkpoint_nfev': int(ckpt['nfev']) if ckpt else 0}
     if ckpt:
         X0 = np.array(ckpt['params'], dtype=float)
         print(
@@ -1923,7 +1925,8 @@ def main():
     # parameters. Associate diagnostics with the parameters and curve we save.
     fit_info = obj.statistics(params_best, y_t, diagnostics=True)
     fit_info.update(optimizer_objective=float(res.fun), e_fit_min=E_FIT_MIN, e_fit_max=E_FIT_MAX,
-                    exp_sigma_floor=SIGMA_FLOOR, talys_points_per_bin=N_PER_BIN, bin_width=BIN_WIDTH)
+                    exp_sigma_floor=SIGMA_FLOOR, talys_points_per_bin=N_PER_BIN, bin_width=BIN_WIDTH,
+                    **resume_info)
     jac = getattr(res, 'jac', None)
     if jac is None and str(script.get('final_jacobian', 'n')).strip().lower() in ('y', 'yes', 'true', '1'):
         jac = final_jacobian(obj, params_best, opt_params, script)
@@ -1968,4 +1971,5 @@ def main():
 
 
 if __name__ == "__main__":
+    exit_on_sigterm()   # condor eviction: remove the temporary npz on the way out
     main()

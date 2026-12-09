@@ -1,6 +1,11 @@
 """Outputs are written atomically, and lost or partial outputs are never treated as done."""
 
+import contextlib
+import io
+import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -66,11 +71,50 @@ class AtomicWriteTest(unittest.TestCase):
                 self.save()
         self.assertEqual(path.read_bytes(), before)
 
-    def test_fitter_entry_point_fails_when_the_save_fails(self):
-        # main() ends with save_results; any exception there exits non-zero.
-        with patch.object(optimizer, 'atomic_savez', side_effect=OSError('disk full')):
+    def run_main(self, checkpoint=None):
+        """talys_opt_with_unc.main() on a 1-parameter fit with TALYS replaced by c * smooth(E)."""
+        centres = np.arange(1.1, 4.0, 0.2)
+        smooth = lambda E: 50.0 / E * np.exp(-6.0 / np.sqrt(E))
+        data = self.dir / 'fit_dE_0.2_run0.csv'
+        data.write_text("# E,sigma| dE=0.2\n" + "".join(f"{e},{1e3 * smooth(e)}\n" for e in centres))
+        ops = [optimizer._parse_opt_line('c 1.2 0.1 10')]
+        script = {'exp_file': str(data), 'talys_output_dir': str(self.dir), 'method': 'Powell',
+                  'e_fit_min': '0', 'debug_every': '0', 'maxiter': '20', 'prior_rel_std': '0'}
+        cfg = {'opt_params': ops, 'script': script, 'tar': 'Mg', 'proj': 'a', 'ejec': 'p', 'residual': 'Al'}
+        if checkpoint:
+            (self.dir / 'RUN_0').mkdir(exist_ok=True)
+            optimizer.checkpoint_save(str(self.dir / 'RUN_0' / 'checkpoint.json'), data.stem, checkpoint)
+        talys = lambda p, c: (c['_talys_E_cm'], p[0] * 1e3 * smooth(c['_talys_E_cm']))
+        with patch('sys.argv', ['talys_opt_with_unc.py']), \
+                patch.object(optimizer, 'load_config', return_value=cfg), \
+                patch.object(optimizer, 'run_talys_get_xs', side_effect=talys), \
+                patch.object(optimizer, 'run_talys_get_rate',
+                             return_value=((np.array([1.0]), np.array([1.0])), None)), \
+                patch.object(optimizer, 'plot_best_fit_xs'), patch.object(optimizer, 'plot_reaction_rate'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            optimizer.main()
+        return self.dir / 'RUN_0' / 'talys_results_fit_dE_0.2_run0.npz'
+
+    def test_fitter_main_fails_when_the_save_fails(self):
+        npz = self.dir / 'RUN_0' / 'talys_results_fit_dE_0.2_run0.npz'
+        with patch.object(np, 'savez', lambda *args, **kwargs: None):
+            with self.assertRaises(atomic_io.OutputWriteError):
+                self.run_main()
+        self.assertFalse(npz.exists())
+        self.assertEqual([p.name for p in (self.dir / 'RUN_0').glob('*.tmp')], [])
+        with patch.object(np, 'savez', side_effect=OSError(28, 'No space left on device')):
             with self.assertRaises(OSError):
-                self.save()
+                self.run_main()
+        self.assertFalse(npz.exists())
+
+    def test_fit_records_whether_it_resumed_from_a_checkpoint(self):
+        with np.load(self.run_main()) as fresh:
+            self.assertFalse(bool(fresh['resumed_from_checkpoint']))
+            self.assertEqual(int(fresh['checkpoint_nfev']), 0)
+        entry = {'params': [1.05], 'param_names': ['c'], 'loss': 1.0, 'nfev': 37, 'timestamp': 't'}
+        with np.load(self.run_main(checkpoint=entry)) as resumed:
+            self.assertTrue(bool(resumed['resumed_from_checkpoint']))
+            self.assertEqual(int(resumed['checkpoint_nfev']), 37)
 
     def test_text_tables_are_verified(self):
         path = self.dir / 'xs.csv'
@@ -107,6 +151,61 @@ class AtomicWriteTest(unittest.TestCase):
         self.assertFalse(atomic_io.npz_is_complete(cut, ['a']))
         self.assertFalse(atomic_io.npz_is_complete(self.dir / 'absent.npz'))
 
+    def test_an_io_error_is_not_mistaken_for_an_incomplete_file(self):
+        good = self.dir / 'good.npz'
+        np.savez(good, a=np.ones(4))
+        with patch.object(np, 'load', side_effect=OSError(5, 'Input/output error')):
+            with self.assertRaises(OSError):
+                atomic_io.npz_is_complete(good, ['a'])
+        self.assertTrue(good.exists())
+
+    def test_temporary_names_are_unique_per_thread(self):
+        import threading
+        names = []
+        real_open = open
+        # All four threads hold their temporary file open at once, so a thread
+        # id cannot be reused by a later thread.
+        barrier = threading.Barrier(4, timeout=10)
+
+        def spy(file, *args, **kwargs):
+            handle = real_open(file, *args, **kwargs)
+            if str(file).endswith('.tmp'):
+                names.append(Path(file).name)
+                barrier.wait()
+            return handle
+
+        with patch('builtins.open', spy):
+            threads = [threading.Thread(target=atomic_io.atomic_copyfile,
+                                        args=(__file__, self.dir / 'copy.py')) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(len(set(names)), 4)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ['copy.py'])
+
+    def test_sigterm_removes_the_temporary_file(self):
+        # A condor eviction sends SIGTERM; the leaf scripts turn it into SystemExit(143).
+        script = (
+            "import os, sys, time\n"
+            "from common.atomic_io import atomic_open, exit_on_sigterm\n"
+            "exit_on_sigterm()\n"
+            "with atomic_open(sys.argv[1], 'w') as fh:\n"
+            "    fh.write('partial')\n"
+            "    fh.flush()\n"
+            "    print('writing', flush=True)\n"
+            "    time.sleep(30)\n"
+        )
+        target = self.dir / 'out.npz'
+        root = Path(__file__).resolve().parent.parent
+        proc = subprocess.Popen([sys.executable, '-c', script, str(target)], cwd=root,
+                                stdout=subprocess.PIPE, text=True,
+                                env=dict(os.environ, PYTHONPATH=str(root)))
+        self.assertEqual(proc.stdout.readline().strip(), 'writing')
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=20), 143)
+        proc.stdout.close()
+        self.assertEqual(list(self.dir.iterdir()), [])
 
 FAKE_FITTER = """
 import argparse, os, sys
@@ -194,7 +293,7 @@ class PipelineFailureTest(unittest.TestCase):
              patch.dict('os.environ', {'FAKE_FIT_MODE': 'none'}), \
              self.assertRaises(SystemExit) as raised:
             tesseract.main()
-        self.assertIn('fit(s) failed', str(raised.exception.code))
+        self.assertEqual(raised.exception.code, tesseract.EXIT_FIT_FAILED)
 
         with patch.object(sys, 'argv', ['tesseract.py', '--input', str(config), '--run-idx', '0']), \
              patch.dict('os.environ', {'FAKE_FIT_MODE': 'ok'}):
