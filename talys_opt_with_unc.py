@@ -42,6 +42,7 @@ from scipy.optimize import minimize
 
 from nucres.ratesmc_output import read_ratesmc_out
 from nucres.read_qvals import atomic_mass_u
+from common.atomic_io import atomic_savez
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Keys in [talys] that are consumed by this script but NOT written to talys.inp.
@@ -1388,7 +1389,9 @@ def save_results(cfg, x_exp, y_exp, y_err, x_xs, y_xs, x_rate, y_rate, params_be
     exp_file = cfg['script'].get('exp_file', 'exp')
     stem     = os.path.splitext(os.path.basename(exp_file))[0]
     path     = os.path.join(out_dir, f"talys_results_{stem}.npz")
-    np.savez(
+    # Atomic and read back (raises on failure): tesseract.py skips a fit whose
+    # npz exists, so a half-written file must never reach this path.
+    atomic_savez(
         path,
         x_exp       = x_exp,
         y_exp       = y_exp,
@@ -1555,8 +1558,8 @@ def replot(npz_path: str, tesseract_path: str = "tesseract.in",
 # Some runs finish optimisation fine but TALYS fails to produce the channel rate
 # on that attempt (see the try/except around run_talys_get_rate() in main()).
 # save_results() still writes the .npz unconditionally, just with empty
-# x_rate / y_best_rate arrays, so tesseract.py's existence-only skip check
-# (`if npz.exists(): continue`) treats that run as "done" forever.  These
+# x_rate / y_best_rate arrays, so tesseract.py's skip check (complete npz
+# present) treats that run as "done" forever.  These
 # helpers find such npz files, reuse their already-saved params_best to run
 # TALYS once more (astro-only, no re-optimisation), and patch just the rate
 # fields in place.
@@ -1661,7 +1664,7 @@ def fix_missing_rate(npz_path: str, cfg: dict, shared_out: str) -> str:
     x_rate, y_rate = rate_best
     data['x_rate']      = x_rate
     data['y_best_rate'] = y_rate
-    np.savez(npz_path, **data)
+    atomic_savez(npz_path, **data)
     print(f"[fix-rates] {npz_path}: rate recovered ({len(x_rate)} T9 points) — npz updated.")
 
     _append_rate_recovered_note(shared_out, npz_path, len(x_rate))
@@ -1912,9 +1915,9 @@ def main():
     # ── Best-fit XS curve ─────────────────────────────────────────────────────
     out_xs = run_talys_get_xs(params_best, cfg)
     if out_xs is None:
-        print("\nWARNING: TALYS failed at best-fit parameters.")
+        # No npz can be written; exit non-zero so the failure is not silent.
         checkpoint_clear(checkpoint_path, checkpoint_key)
-        return
+        raise SystemExit("ERROR: TALYS failed at best-fit parameters; no results saved.")
     x_t, y_t = out_xs
     # At a finite evaluation limit, a trial probe can differ from the returned
     # parameters. Associate diagnostics with the parameters and curve we save.

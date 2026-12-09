@@ -19,6 +19,7 @@ import os
 import re
 from pathlib import Path
 
+from common.atomic_io import atomic_open, atomic_savetxt
 from nucres.resonance import alpha_omp_metadata
 from nucres.reaction_names import file_stem
 from nucres.resonance_sum import ResonanceSum, rows_from_dataframe
@@ -174,7 +175,7 @@ def main():
         E_test = np.linspace(args.E_min, args.E_max, args.n_grid_points)
         xs_unint = res_sum.sigma(E_test)
 
-        np.savetxt(
+        atomic_savetxt(
             unint_file,
             np.column_stack((E_test, xs_unint * 1e3)),
             delimiter=",",
@@ -208,7 +209,7 @@ def main():
             E_bins, xs_bin = binned_cross_section(res_sum, args.E_min, args.E_max, dE)
 
             outfile = os.path.join(args.output_dir, f"{stem}_integrated_xs_dE_{dE}{tag_suffix}.csv")
-            np.savetxt(
+            atomic_savetxt(
                 outfile,
                 np.column_stack((E_bins, xs_bin)),
                 delimiter=",",
@@ -219,7 +220,7 @@ def main():
 
     implicit_meta = {"reaction": reaction, "common": common_meta, "run": run_meta}
     metadata_file = unint_file.replace(".txt", "_metadata.json")
-    with open(metadata_file, "w", encoding="utf-8") as fh:
+    with atomic_open(metadata_file, "w", encoding="utf-8") as fh:
         json.dump(implicit_meta, fh, indent=2, sort_keys=True)
     print(f"Saved metadata to {metadata_file}")
 

@@ -15,8 +15,11 @@ Rules:
   • If a section is ABSENT   → its outputs are assumed to already exist.
       The pipeline checks for those output files before proceeding and
       exits with a clear error if any are missing.
-  • All skip/resume decisions are file-existence checks — no interactive
-      prompts, safe for nohup / background execution.
+  • All skip/resume decisions are file checks — no interactive prompts,
+      safe for nohup / background execution. Outputs are written atomically
+      (temporary file + rename); [integration] tables and [talys] npz files
+      must also read back complete, otherwise they are redone. A failed fit
+      makes the pipeline exit non-zero after the remaining fits have run.
   • [ratesmc] is the one exception: nothing downstream ([integration]/
       [talys]) reads RatesMC's own output, so if the RatesMC executable
       can't be resolved this step is skipped with a warning instead of
@@ -59,6 +62,7 @@ from nucres.physics import wigner_limit_eV
 from nucres.reaction_names import file_stem
 from nucres.ratesmc_output import count_valid_rate_rows
 from common.provenance import provenance_record
+from common.atomic_io import atomic_copyfile, npz_is_complete, table_is_complete
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -153,6 +157,24 @@ def _integrated_output_paths(reaction: str, dE_list: list, tag: str, runs: int,
                 Path(output_dir) / f"{stem}_integrated_xs_dE_{dE}{tag_suffix}.csv"
             )
     return paths
+
+
+# Keys every fit npz has (save_results in talys_opt_with_unc.py); a file
+# without them is not a completed fit. y_xs_binned (added 2026-10-29) is not
+# required, so fits saved before then still count as done.
+TALYS_NPZ_KEYS = ("x_exp", "y_exp", "y_err", "x_xs", "y_xs", "x_rate", "y_best_rate",
+                  "params_best", "param_names")
+
+
+def _move_aside(path: Path) -> Path:
+    """Rename an incomplete output to <name>.incomplete[.N] so it is kept but never reused."""
+    aside = path.with_name(path.name + ".incomplete")
+    n = 1
+    while aside.exists():
+        aside = path.with_name(f"{path.name}.incomplete.{n}")
+        n += 1
+    os.replace(path, aside)
+    return aside
 
 
 def _talys_npz_path(exp_file: Path, out_root: str = "talys_opt") -> Path:
@@ -700,7 +722,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                                     ('RatesMC.sfact', 'keep_sfactor')] if ratesmc_common[o]]
             for name in keep:
                 if (scratch / name).is_file() and not (scratch / name).is_symlink():
-                    shutil.copyfile(scratch / name, run_dir / name)
+                    atomic_copyfile(scratch / name, run_dir / name)
             _copy_tail(scratch / "RatesMC.stdout", stdout_path)
             _condense_contributions(scratch / "RatesMC.cont", run_dir / "RatesMC.cont.top")
         finally:
@@ -715,7 +737,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                               {"status": "no valid rates produced", "returncode": result.returncode,
                                "log": str(stdout_path)})
             continue
-        shutil.copyfile(rates_out, outfile)
+        atomic_copyfile(rates_out, outfile)
         _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
                           {"status": "ok", "returncode": result.returncode, "rate_rows": n_rows,
                            "log": str(stdout_path)})
@@ -745,7 +767,7 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
       unintegrated : {reaction}_xs_unintegrated_parallel_{base_tag}_run{j}.txt
       integrated   : {target}_{proj}{ejec}_{residual}_integrated_xs_dE_{dE}_{base_tag}_run{j}.csv
 
-    Skips a (run, file) silently if the outputs already exist.
+    Skips a (run, file) if the outputs already exist and read back as non-empty tables.
     """
     reaction      = basics['reaction']
     E_min         = basics.get('E_min_mev', '0.1')
@@ -773,7 +795,11 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
             Path(int_output_dir) / f"{stem}_integrated_xs_dE_{dE}{tag_suffix}.csv"
             for dE in dE_lst
         ]
-        all_exist = unint.exists() and all(f.exists() for f in int_files)
+        # A file that exists but is empty or unreadable (a run killed while
+        # writing it) counts as missing and is regenerated.
+        unint_ok  = table_is_complete(unint)
+        int_ok    = [table_is_complete(f) for f in int_files]
+        all_exist = unint_ok and all(int_ok)
         if not all_exist:
             cmd = [
                 _PYTHON, str(_SCRIPT_DIR / "generate_cross_sections_vectorized.py"),
@@ -788,11 +814,10 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
                 "--output-dir",             int_output_dir,
                 "--unint-dir",              unint_dir,
             ]
-            # Skip sub-steps whose files already exist
-            if unint.exists():
+            # Skip sub-steps whose files are already complete
+            if unint_ok:
                 cmd.append("--skip-unintegrated")
-            existing_int = [f for f in int_files if f.exists()]
-            if len(existing_int) == len(int_files):
+            if all(int_ok):
                 cmd.append("--skip-integrated")
 
             print(f"[integration] run {j}/{runs-1} ...", flush=True)
@@ -816,13 +841,17 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
 # Step 3 — [talys]
 # ─────────────────────────────────────────────────────────────────────────────
 def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
-                    run_idx: int = None) -> None:
+                    run_idx: int = None) -> list:
     """
     Invoke talys_opt_with_unc.py once for every file in *exp_files*.
-    Skips a file silently if its results .npz already exists.
+    Skips a file if its results .npz is already complete (readable, with the
+    result keys); an empty or truncated npz, e.g. from a job evicted while
+    saving, is moved aside and the fit is redone.
     If run_idx is given, only process files whose name contains _run{run_idx}.
 
     exp_files : list of Path — the integrated XS files to fit
+    Returns the names of the files whose fit failed (non-zero exit, or no
+    complete npz afterwards); the other fits still run.
     """
     if run_idx is not None:
         exp_files = [f for f in exp_files if re.search(rf'_run{run_idx}(\D|$)', f.stem)]
@@ -838,11 +867,16 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
         )
 
     n_skipped = 0
+    failed = []
     for exp_file in exp_files:
         npz = _talys_npz_path(exp_file, out_root=talys_out_dir)
-        if npz.exists():
+        if npz_is_complete(npz, TALYS_NPZ_KEYS):
             n_skipped += 1
             continue
+        if npz.exists():
+            aside = _move_aside(npz)
+            print(f"[talys] WARNING: {npz} is empty or incomplete; moved to {aside.name} "
+                  "and refitting.", flush=True)
 
         print(f"[talys] Fitting {exp_file.name} ...", flush=True)
         cmd = [
@@ -852,12 +886,19 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
             "--output-dir", talys_out_dir,
         ]
         result = subprocess.run(cmd)
+        # Continue with the other files, but report the failure in the exit status.
         if result.returncode != 0:
-            # Log and continue — one failed fit should not abort the whole loop
-            print(f"[talys] WARNING: optimisation failed for {exp_file.name}.", flush=True)
+            failed.append(exp_file.name)
+            print(f"[talys] ERROR: optimisation failed for {exp_file.name} "
+                  f"(exit code {result.returncode}).", flush=True)
+        elif not npz_is_complete(npz, TALYS_NPZ_KEYS):
+            failed.append(exp_file.name)
+            print(f"[talys] ERROR: {exp_file.name}: fitter exited 0 but {npz} is missing "
+                  "or incomplete.", flush=True)
 
     if n_skipped:
         print(f"[talys] {n_skipped}/{len(exp_files)} file(s) already had results — skipped.")
+    return failed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1007,10 +1048,10 @@ def main():
                 [f for f in exp_files if re.search(rf'_run{run_idx}(\D|$)', f.stem)]
                 if run_idx is not None else exp_files
             )
-            missing = [p for p in check_files if not p.exists()]
+            missing = [p for p in check_files if not table_is_complete(p)]
             if missing:
                 sys.exit(
-                    "[talys] Some integrated XS files are unexpectedly missing:\n"
+                    "[talys] Some integrated XS files are unexpectedly missing or empty:\n"
                     + "\n".join(f"  {p}" for p in missing)
                 )
         else:
@@ -1030,8 +1071,10 @@ def main():
                 exp_files = [Path(exp_tmpl)]
 
         _banner("talys", "start")
-        step3_talys_opt(talys, exp_files, args.input, run_idx=run_idx)
+        talys_failed = step3_talys_opt(talys, exp_files, args.input, run_idx=run_idx)
         _banner("talys", "end")
+    else:
+        talys_failed = []
 
     if ratesmc_thread is not None:
         if ratesmc_thread.is_alive():
@@ -1040,6 +1083,9 @@ def main():
         if ratesmc_error:
             raise ratesmc_error[0]
 
+    if talys_failed:
+        sys.exit(f"[talys] {len(talys_failed)} fit(s) failed: {', '.join(talys_failed)}. "
+                 "Pipeline incomplete.")
     print("Pipeline complete.")
 
 

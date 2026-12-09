@@ -10,6 +10,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
+from common.atomic_io import atomic_open
 from nucres.generator import HFBSamplerConfig, synthesize_sigma_from_hfb
 from nucres.physics import MASS_PROTON
 from nucres.ratesmc_export import (
@@ -154,7 +155,9 @@ def inject_rows(
     if header_line:
         text[header_idx] = header_line
     new_lines = text[:data_start] + rows + text[data_end:]
-    out_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    # Atomic: tesseract.py skips a run whose .in exists, so never leave a partial one.
+    with atomic_open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(new_lines) + "\n")
 
 
 def _sanitize_reaction_name(name: str) -> str:
@@ -1282,7 +1285,7 @@ def build_ratesmc_input(args) -> None:
         },
     }
     meta_path = output_path.with_name(output_path.stem + "_meta.json")
-    with open(meta_path, "w", encoding="utf-8") as fh:
+    with atomic_open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(implicit_meta, fh, indent=2, sort_keys=True, default=str)
     print(f"Wrote implicit-value metadata to {meta_path}")
     if level_density.get("hfb_A_mismatch") or level_density.get("hfb_Z_mismatch"):

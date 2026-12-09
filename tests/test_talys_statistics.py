@@ -327,9 +327,12 @@ class CheckpointTest(unittest.TestCase):
                         patch.object(topt, "run_talys_get_xs", return_value=None) as xs, \
                         patch.object(topt, "run_talys_get_rate") as rate, \
                         patch.object(topt, "save_results") as save, \
-                        contextlib.redirect_stdout(io.StringIO()):
+                        contextlib.redirect_stdout(io.StringIO()), \
+                        self.assertRaises(SystemExit) as stopped:
                     topt.main()
 
+                # No results can be saved, so the fit must exit non-zero.
+                self.assertIn("TALYS failed at best-fit", str(stopped.exception.code))
                 optimize.assert_called_once()
                 xs.assert_called_once()
                 rate.assert_not_called()
