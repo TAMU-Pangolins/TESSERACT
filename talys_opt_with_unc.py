@@ -454,19 +454,20 @@ def load_config(tesseract_path: str) -> dict:
 
     # Fail at start-up, not after the first TALYS run, on an invalid choice.
     observable = fit_observable(script_cfg)
-    fit_rate_source(script_cfg)
+    rate_source = fit_rate_source(script_cfg)
     if os.path.basename(str(script_cfg.get('talys_xs_file', ''))) == 'binary.tot':
         # The exclusive reader takes column 2, which in binary.tot is gamma:
         # it would silently fit (a,g). binary.tot is read by column name.
         raise ValueError("talys_xs_file = binary.tot would read its gamma column; "
                          "set fit_observable = binary instead")
-    if observable == 'binary':
-        if script_cfg.get('talys_xs_file'):
-            raise ValueError("talys_xs_file selects an exclusive-channel file; it cannot be "
-                             "combined with fit_observable = binary (which reads binary.tot)")
+    if observable == 'binary' and script_cfg.get('talys_xs_file'):
+        raise ValueError("talys_xs_file selects an exclusive-channel file; it cannot be "
+                         "combined with fit_observable = binary (which reads binary.tot)")
+    if observable == 'binary' or rate_source == 'astrorate_binary_corrected':
         if str(talys_fixed.get('filetotal', 'y')).strip().lower().startswith('n'):
-            raise ValueError("fit_observable = binary reads binary.tot, which TALYS only "
-                             "writes with filetotal y; remove 'filetotal n' from [talys]")
+            raise ValueError(f"fit_observable = {observable} with fit_rate_source = {rate_source} "
+                             "reads binary.tot, which TALYS only writes with filetotal y; "
+                             "remove 'filetotal n' from [talys]")
 
     return {
         'basics':      basics,
@@ -769,10 +770,9 @@ def run_talys_get_rate(
             return None, None
         try:
             xs = read_channel_xs(wd, cfg)
-        except TalysOutputError as exc:
-            # Astro mode chooses its own energies; its cross section is not
-            # used for the fit, so a missing file must not cost the rate.
-            print(f"[TALYS] astro run: {exc}", flush=True)
+        except TalysOutputError:
+            # TALYS writes no cross-section files with astro y, so binary.tot
+            # is expected to be absent here; this σ is not used for the fit.
             xs = None
         return read_astrorate(wd, cfg), _ap_tot_in_exp_frame(xs, cfg)
     finally:
@@ -782,7 +782,8 @@ def run_talys_get_rate(
 # ─────────────────────────────────────────────────────────────────────────────
 # Rate from the Maxwellian integral of the fitted cross section
 # ─────────────────────────────────────────────────────────────────────────────
-def maxwellian_rate(e_cm, sigma_mb, t9, mu: float, n_points: int = RATE_INTEGRATE_POINTS):
+def maxwellian_rate(e_cm, sigma_mb, t9, mu: float, n_points: int = RATE_INTEGRATE_POINTS,
+                    e_ref: float = 0.0):
     """
     N_A<sigma v> (cm^3 mol^-1 s^-1) at each T9 from sigma (mb) at c.m.
     energies e_cm (MeV), and the fraction of the integral an energy above the
@@ -794,7 +795,9 @@ def maxwellian_rate(e_cm, sigma_mb, t9, mu: float, n_points: int = RATE_INTEGRAT
     positive values are bridged; the trapezoid rule integrates
     E sigma exp(-E/kT). Nothing below the grid is added, so the rate is low
     wherever the Gamow window reaches below the first positive sigma.
-    Fewer than two positive values give NaN.
+    Fewer than two positive values give NaN. With e_ref > 0 every rate is
+    multiplied by exp(e_ref/kT): use it, with the same e_ref, only for a
+    ratio of two rates, which then cannot underflow at low T9.
     """
     from scipy.integrate import trapezoid
 
@@ -817,9 +820,9 @@ def maxwellian_rate(e_cm, sigma_mb, t9, mu: float, n_points: int = RATE_INTEGRAT
     with np.errstate(over='ignore', under='ignore'):
         for i, t in enumerate(t9):
             kt = t / GK_PER_MEV
-            body = trapezoid(fine * sigma_b * np.exp(-fine / kt), fine)
+            body = trapezoid(fine * sigma_b * np.exp(-(fine - e_ref) / kt), fine)
             # int_Emax^inf E exp(-E/kT) dE = kT (Emax + kT) exp(-Emax/kT)
-            above = sigma_b[-1] * kt * (fine[-1] + kt) * np.exp(-fine[-1] / kt)
+            above = sigma_b[-1] * kt * (fine[-1] + kt) * np.exp(-(fine[-1] - e_ref) / kt)
             rate[i] = RATE_CONSTANT / np.sqrt(mu * t ** 3) * body
             tail[i] = above / (body + above) if body + above > 0.0 else 0.0
     return rate, tail
@@ -876,7 +879,9 @@ def run_talys_integration_xs(opt_values: np.ndarray, cfg: dict):
             if out['energy'] is None:
                 out['energy'] = np.asarray(xy[0], dtype=float)
             elif len(xy[0]) != len(out['energy']) or not np.allclose(xy[0], out['energy']):
-                raise TalysOutputError(f"ap.tot and binary.tot energies differ in {wd}")
+                out['binary_error'] = f"ap.tot and binary.tot energies differ in {wd}"
+                out['binary'] = None
+                continue
             out[name] = np.asarray(xy[1], dtype=float)
         return out
     finally:
@@ -909,8 +914,15 @@ def integrated_rate_record(opt_values: np.ndarray, cfg: dict, astro=None):
                                  stayed at its last value;
       fit_rate_binary_factor     <sigma v>_binary / <sigma v>_exclusive, both
                                  integrated the same way from binary.tot and
-                                 ap.tot of this run, so the low-T integration
-                                 error cancels;
+                                 ap.tot of this run, from the first energy
+                                 where both are positive and scaled by
+                                 exp(E_lo/kT), so the low-T integration error
+                                 cancels and the ratio cannot underflow;
+      fit_rate_binary_factor_tail  the larger of the two integrals' parts
+                                 missing above the grid (the factor is
+                                 truncated there);
+      fit_rate_binary_factor_ok  False if the factor is not finite at some
+                                 T9; then no corrected rate is given;
       fit_rate_binary_corrected  astrorate x fit_rate_binary_factor: TALYS's
                                  residual-production (exclusive) rate turned
                                  into the binary (first-emission) rate;
@@ -939,9 +951,24 @@ def integrated_rate_record(opt_values: np.ndarray, cfg: dict, astro=None):
     elif out['binary_error']:
         print(f"\nWARNING: {out['binary_error']}", flush=True)
     if 'exclusive' in rates and 'binary' in rates:
-        factor = binary_correction_factor(rates['binary'][0], rates['exclusive'][0])
+        # Integrate both from the first energy where both are positive (xseps
+        # can zero one and not the other at the bottom, which would blow the
+        # low-T9 ratio up by exp(dE/kT)), each scaled by exp(E_lo/kT) so the
+        # ratio cannot underflow.
+        both = (out['exclusive'] > 0.0) & (out['binary'] > 0.0)
+        start = int(np.argmax(both)) if np.any(both) else 0
+        e_ref = float(e_cm[start])
+        scaled = {name: maxwellian_rate(e_cm[start:], out[name][start:], t9, cfg['_mu_u'], e_ref=e_ref)
+                  for name in ('exclusive', 'binary')}
+        factor = binary_correction_factor(scaled['binary'][0], scaled['exclusive'][0])
         info['fit_rate_binary_factor'] = factor
-        if astro is not None:
+        # Above the integration grid the factor is truncated (excl/binary keeps falling).
+        info['fit_rate_binary_factor_tail'] = np.maximum(scaled['binary'][1], scaled['exclusive'][1])
+        info['fit_rate_binary_factor_ok'] = bool(np.all(np.isfinite(factor)))
+        if not info['fit_rate_binary_factor_ok']:
+            print(f"\nWARNING: binary/exclusive factor is not finite at T9 "
+                  f"{np.asarray(t9)[~np.isfinite(factor)]}; no corrected rate.", flush=True)
+        elif astro is not None:
             info['fit_rate_binary_corrected'] = np.asarray(astro[1], dtype=float) * factor
     elif out['binary_error']:
         print(f"\nWARNING: no binary correction factor: {out['binary_error']}", flush=True)
@@ -977,8 +1004,9 @@ def best_fit_rates(opt_values: np.ndarray, cfg: dict):
     fit_rate_astro. The integrate and astrorate_binary_corrected modes also
     run TALYS once on the integration grid and save every rate
     integrated_rate_record gives, whichever is primary.
-    astrorate_binary_corrected needs both astrorate and binary.tot, and
-    raises TalysOutputError if binary.tot is missing.
+    astrorate_binary_corrected needs astrorate, binary.tot and a finite
+    factor; without them it warns and returns no primary rate, so the fit
+    is saved with an empty rate that --fix-missing-rates can recover.
     """
     source = fit_rate_source(cfg['script'])
     astro, _ = run_talys_get_rate(opt_values, cfg)
@@ -992,9 +1020,11 @@ def best_fit_rates(opt_values: np.ndarray, cfg: dict):
     t9, extra = integrated_rate_record(opt_values, cfg, astro)
     info.update(extra)
     if (source == 'astrorate_binary_corrected' and astro is not None
-            and 'x_xs_integrate' in extra and 'fit_rate_binary_factor' not in extra):
-        raise TalysOutputError("fit_rate_source = astrorate_binary_corrected needs binary.tot and "
-                               "ap.tot from the integration run; one is missing.")
+            and 'fit_rate_binary_corrected' not in extra):
+        print("\nWARNING: fit_rate_source = astrorate_binary_corrected needs a finite factor from "
+              "binary.tot and ap.tot of the integration run; saving the fit without a primary "
+              "rate (recover it with --fix-rates).", flush=True)
+        return np.array([]), np.array([]), info
     primary = info.get(RATE_PRIMARY[source])
     if primary is None or not len(primary):
         return np.array([]), np.array([]), info
@@ -2378,8 +2408,6 @@ def main():
                 print(f"\nNOTE: {rmc_path} not found — it will not be plotted.")
             plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=ratesmc_xy,
                                out_dir=run_dir, label=RATE_LABELS[RATE_SOURCE])
-    except TalysOutputError:
-        raise
     except Exception as exc:
         print(f"\nWARNING: Could not compute/plot reaction rate: {exc!r}")
     fit_info.update(fit_observable=OBSERVABLE, fit_rate_source=RATE_SOURCE,

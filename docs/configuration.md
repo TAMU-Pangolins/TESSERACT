@@ -341,8 +341,12 @@ saved as the primary best-fit rate:
   `fit_observable = exclusive`.
 - `astrorate_binary_corrected`: astrorate × ⟨σv⟩_binary / ⟨σv⟩_excl. Both ⟨σv⟩
   are integrated the same way from binary.tot and ap.tot of one extra TALYS run
-  at the best fit, so the integration error at low T9 cancels in the ratio and
-  TALYS's own low-T rate is kept. This is the default with
+  at the best fit, starting at the first energy where both σ are positive and
+  scaled by exp(E_lo/kT), so the integration error at low T9 cancels in the
+  ratio, the ratio cannot underflow, and TALYS's own low-T rate is kept. If the
+  factor is not finite, or binary.tot is missing from that run, the fit is saved
+  with an empty primary rate and a warning; `--fix-missing-rates` recovers it.
+  `filetotal n` is rejected with this source too. This is the default with
   `fit_observable = binary`. For 22Mg at x0 the factor is ×1.00 at T9 ≤ 0.5,
   ×1.01 at T9 1, ×1.08 at T9 2 and ×1.19 at T9 3.
 - `integrate`: the Maxwellian integral of the fitted observable from that
@@ -535,7 +539,12 @@ Since 2026-12-15 they also include:
   mode.
 - With `integrate` or `astrorate_binary_corrected`, on the `x_rate`
   temperatures: `fit_rate_integrated` and `fit_rate_integrated_tail`,
-  `fit_rate_binary_factor`, `fit_rate_binary_corrected`, `rate_integrate_emin`
+  `fit_rate_binary_factor`, `fit_rate_binary_factor_tail` (the larger part of
+  either integral missing above the grid; the factor is truncated there, about
+  0.5 % at T9 3 with a 5 MeV top and negligible on production grids up to
+  10 MeV, so use the factor at T9 ≤ 3), `fit_rate_binary_factor_ok` (False when
+  the factor is not finite at some T9; then no corrected rate is saved),
+  `fit_rate_binary_corrected`, `rate_integrate_emin`
   and `rate_integrate_emax` (c.m. MeV), and the integration run's cross
   sections `x_xs_integrate`, `y_xs_integrate` (fitted observable),
   `y_xs_integrate_exclusive` and `y_xs_integrate_binary`.

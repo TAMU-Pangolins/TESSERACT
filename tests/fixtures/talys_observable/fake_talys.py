@@ -40,7 +40,12 @@ def exclusive(e):
     return binary(e) / (1.0 + math.exp((e - 5.0) / (0.4 * temperature)))
 
 
-with open('ap.tot', 'w') as fh:
+# Real TALYS 1.95: astro y skips the cross-section output (talysreaction.f: no call
+# output), and binary.tot needs filetotal, which defaults to y for > 1 energy.
+astro = values.get('astro') == 'y'
+filetotal = values.get('filetotal', 'y' if len(energies) > 1 else 'n').startswith('y')
+
+with open(os.devnull if astro else 'ap.tot', 'w') as fh:
     fh.write('# a +  22Mg: Total exclusive   (a,p)   cross section\n#         \n#         \n')
     fh.write(f'# # energies = {len(energies):5d}\n')
     fh.write('#    E       Total     Discrete       Continuum  (a,gp)\n')
@@ -48,7 +53,7 @@ with open('ap.tot', 'w') as fh:
         s = exclusive(e)
         fh.write(f'{e:12.5E}{s:12.5E}{s:12.5E}{0.0:12.5E}{0.0:12.5E}\n')
 
-if os.environ.get('FAKE_TALYS_NO_BINARY') != '1':
+if os.environ.get('FAKE_TALYS_NO_BINARY') != '1' and filetotal and not astro:
     names = ['gamma', 'neutron', 'proton', 'deuteron', 'triton', 'helium-3', 'alpha']
     with open('binary.tot', 'w') as fh:
         fh.write('# a +  22Mg Binary cross sections\n# \n# \n')

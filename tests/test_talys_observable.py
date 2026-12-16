@@ -245,6 +245,9 @@ class DefaultGoldenTest(TemporaryDirectoryTest):
         else:
             self.assertEqual(len(self._old_lines(text).splitlines()), len(golden_text.splitlines()))
             self.assertEqual(inputs.count('----'), golden_inputs.count('----'))
+            # Parameter values may differ in the last bit; the keywords may not.
+            keywords = lambda text: [line.split()[0] for line in text.splitlines() if line.split()]  # noqa: E731
+            self.assertEqual(keywords(inputs), keywords(golden_inputs))
 
     def test_reference_module_matches_the_stored_golden_files(self):
         """The stored golden files are 7fbe619's output (to 1e-9 on another platform)."""
@@ -327,8 +330,11 @@ class RateIntegrationTest(TemporaryDirectoryTest):
             e_cm = saved['x_xs_integrate'] * cfg['_exp_to_cm']
             rb = optimizer.maxwellian_rate(e_cm, saved['y_xs_integrate_binary'], saved['x_rate'], cfg['_mu_u'])[0]
             rx = optimizer.maxwellian_rate(e_cm, saved['y_xs_integrate_exclusive'], saved['x_rate'], cfg['_mu_u'])[0]
+            # rtol: where both unscaled integrals underflow, binary_correction_factor gives 1 and
+            # the scaled factor gives the low-energy sigma ratio (1.002 for the fake TALYS).
             np.testing.assert_allclose(saved['fit_rate_binary_corrected'],
-                                       saved['fit_rate_astro'] * optimizer.binary_correction_factor(rb, rx))
+                                       saved['fit_rate_astro'] * optimizer.binary_correction_factor(rb, rx),
+                                       rtol=3e-3)
             np.testing.assert_array_equal(saved['fit_rate_integrated'], rb)  # all rates are saved
             self.assertTrue(np.all(saved['fit_rate_binary_factor'] >= 1.0))
         self.assertIn('Rate source : astrorate_binary_corrected', log.read_text())
@@ -341,8 +347,46 @@ class RateIntegrationTest(TemporaryDirectoryTest):
              unittest.mock.patch.object(optimizer, 'run_talys_integration_xs', return_value={
                  'energy': np.linspace(0.1, 5.0, 50), 'exclusive': np.ones(50), 'binary': None,
                  'binary_error': 'no binary.tot'}), _quiet():
-            with self.assertRaises(optimizer.TalysOutputError):
-                optimizer.best_fit_rates(np.array([1.0, 2.0]), cfg)
+            x_rate, y_rate, info = optimizer.best_fit_rates(np.array([1.0, 2.0]), cfg)
+        # The fit is kept with no primary rate (recoverable with --fix-rates), never lost.
+        self.assertEqual((len(x_rate), len(y_rate)), (0, 0))
+        np.testing.assert_array_equal(info['fit_rate_astro'], [2.0])
+
+    def test_a_missing_binary_tot_after_the_fit_saves_the_fit_without_a_rate(self):
+        npz, log, _ = harness.run_pipeline(self.root, extra='fit_rate_source = astrorate_binary_corrected',
+                                           env={'FAKE_TALYS_NO_BINARY': '1'})
+        with np.load(npz) as saved:
+            self.assertEqual(len(saved['y_best_rate']), 0)
+            self.assertTrue(len(saved['params_best']))
+            self.assertTrue(len(saved['fit_rate_astro']))
+
+    def test_factor_uses_the_common_support_and_cannot_underflow(self):
+        cfg = loaded_configuration(self.root)
+        ap = np.loadtxt(FIXTURES / 'mg22_x0_ap.tot', comments='#')
+        binary = np.loadtxt(FIXTURES / 'mg22_x0_binary.tot', comments='#')
+        exclusive = ap[:, 1].copy()
+        exclusive[0] = 0.0                     # xseps zeroed the exclusive value only
+        energy = binary[:, 0] / cfg['_exp_to_lab']
+        out = {'energy': energy, 'exclusive': exclusive, 'binary': binary[:, 3], 'binary_error': None}
+        astro = (optimizer.TALYS_ASTRO_T9.copy(), np.ones(len(optimizer.TALYS_ASTRO_T9)))
+        with unittest.mock.patch.object(optimizer, 'run_talys_integration_xs', return_value=out), _quiet():
+            t9, info = optimizer.integrated_rate_record(np.array([1.0, 2.0]), cfg, astro)
+        factor = info['fit_rate_binary_factor']
+        self.assertTrue(np.all(np.isfinite(factor)))
+        self.assertTrue(np.all(np.abs(factor[t9 <= 0.5] - 1.0) < 2e-3))
+        self.assertTrue(np.all(info['fit_rate_binary_factor_tail'][t9 <= 3.0] < 1e-3))
+        self.assertTrue(info['fit_rate_binary_factor_ok'])
+        self.assertIn('fit_rate_binary_corrected', info)
+        # A factor that is not finite gives a flag and no corrected rate, never NaN in the rate.
+        out['exclusive'] = np.zeros_like(exclusive)
+        with unittest.mock.patch.object(optimizer, 'run_talys_integration_xs', return_value=out), \
+             unittest.mock.patch.object(optimizer, 'run_talys_get_rate', return_value=(astro, None)), _quiet():
+            t9, info = optimizer.integrated_rate_record(np.array([1.0, 2.0]), cfg, astro)
+            cfg['script']['fit_rate_source'] = 'astrorate_binary_corrected'
+            x_rate, y_rate, _ = optimizer.best_fit_rates(np.array([1.0, 2.0]), cfg)
+        self.assertFalse(info['fit_rate_binary_factor_ok'])
+        self.assertNotIn('fit_rate_binary_corrected', info)
+        self.assertEqual((len(x_rate), len(y_rate)), (0, 0))
 
     def test_integrate_mode_saves_both_rates_and_uses_the_integral(self):
         npz, log, _ = harness.run_pipeline(self.root, extra='fit_observable = binary\nfit_rate_source = integrate')
@@ -373,7 +417,8 @@ class OptionValidationTest(TemporaryDirectoryTest):
         for extra, message in [('fit_observable = inclusive', 'fit_observable'),
                                ('fit_rate_source = talys', 'fit_rate_source'),
                                ('fit_observable = binary\ntalys_xs_file = ap.tot', 'talys_xs_file'),
-                               ('fit_observable = binary\nfiletotal = n', 'filetotal')]:
+                               ('fit_observable = binary\nfiletotal = n', 'filetotal'),
+                               ('fit_rate_source = astrorate_binary_corrected\nfiletotal = n', 'filetotal')]:
             with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, message):
                 loaded_configuration(self.root, extra)
 
