@@ -151,33 +151,60 @@ def _fit_extras(z) -> Dict:
     """
     Fit settings and diagnostics that only newer npz files carry:
     sigma_floor (exp_sigma_floor, mb; NaN if absent), objective
-    (fit_objective; 'log' for files written before it existed) and
-    n_at_bound (parameters at a bound; NaN if not recorded).
+    (fit_objective; 'log' for files written before it existed),
+    n_at_bound (parameters at a bound; NaN if not recorded), observable
+    (fit_observable: 'exclusive' TALYS channel file or 'binary' first
+    emission; 'exclusive' for older files) and rate_source (which saved
+    rate read_fit used: 'binary_corrected', 'integrated' or 'astro'; see
+    _preferred_rate).
     """
     floor = float(z['exp_sigma_floor']) if 'exp_sigma_floor' in z.files else np.nan
     objective = str(z['fit_objective']) if 'fit_objective' in z.files else 'log'
+    observable = str(z['fit_observable']) if 'fit_observable' in z.files else 'exclusive'
     if 'at_lower_bound' in z.files and 'at_upper_bound' in z.files:
         n_bound = float(np.sum(np.asarray(z['at_lower_bound'], bool) | np.asarray(z['at_upper_bound'], bool)))
     else:
         n_bound = np.nan
-    return {'sigma_floor': floor, 'objective': objective, 'n_at_bound': n_bound}
+    return {'sigma_floor': floor, 'objective': objective, 'n_at_bound': n_bound,
+            'observable': observable, 'rate_source': _preferred_rate(z)[0]}
+
+
+def _preferred_rate(z):
+    """
+    (name, rate on the x_rate grid) for the rate a fit npz should be judged
+    by: the key named by fit_rate_primary, else fit_rate_integrated (the
+    rate integrated from the fitted cross section), else y_best_rate
+    ('astro'). Older files have only y_best_rate, TALYS's astrorate.
+    """
+    shape = np.shape(z['x_rate'])
+    keys = ([str(z['fit_rate_primary'])] if 'fit_rate_primary' in z.files else []) + ['fit_rate_integrated']
+    for key in keys:
+        if key in z.files and key.startswith('fit_rate_'):
+            y = np.asarray(z[key], float)
+            if y.size and y.shape == shape:
+                return key[len('fit_rate_'):], y
+    return 'astro', np.asarray(z['y_best_rate'], float)
 
 
 def read_fit(path, t9s: Iterable[float]) -> Dict:
     """
     Fitted TALYS rate at each T9 and the lowest fitted energy from a
-    talys_opt npz. Returns {'status', 'fit': {T9: rate}, 'e_lo', 'chi2',
-    'sigma_floor', 'objective', 'n_at_bound'} (the last three from
-    _fit_extras); status is 'ok', 'unreadable' (the npz cannot be loaded or
-    lacks a key) or 'no_rate' (empty rate table).
+    talys_opt npz. The rate is the npz's primary rate (fit_rate_primary,
+    e.g. the binary-corrected TALYS rate), else fit_rate_integrated (the
+    Maxwellian integral of the fitted cross section), else y_best_rate.
+    Returns {'status', 'fit': {T9: rate}, 'e_lo', 'chi2', 'sigma_floor',
+    'objective', 'n_at_bound', 'observable', 'rate_source'} (the last five
+    from _fit_extras); status is 'ok', 'unreadable' (the npz cannot be
+    loaded or lacks a key) or 'no_rate' (empty rate table).
     """
     t9s = tuple(t9s)
     empty = {'fit': {t: np.nan for t in t9s}, 'e_lo': np.nan, 'chi2': np.nan,
-             'sigma_floor': np.nan, 'objective': '', 'n_at_bound': np.nan}
+             'sigma_floor': np.nan, 'objective': '', 'n_at_bound': np.nan,
+             'observable': '', 'rate_source': ''}
     try:
         with np.load(path, allow_pickle=False) as z:
             x = np.asarray(z['x_rate'], float)
-            y = np.asarray(z['y_best_rate'], float)
+            y = _preferred_rate(z)[1]
             xe, ye = np.asarray(z['x_exp'], float), np.asarray(z['y_exp'], float)
             lo = float(z['e_fit_min'])
             hi = float(z['e_fit_max']) if 'e_fit_max' in z.files else np.inf

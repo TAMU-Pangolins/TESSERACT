@@ -66,11 +66,43 @@ before checking the standard channel files; an invalid selected file is reported
 as a failure. Cross sections retain TALYS's millibarn units and the configured
 experimental energy frame.
 
-Rates are read only from `astrorate.<ejectile>`, such as `astrorate.g` for
+With `fit_observable = binary` the cross section is read from `binary.tot` instead
+(see below). Rates are read only from `astrorate.<ejectile>`, such as `astrorate.g` for
 radiative capture or `astrorate.p` for a proton exit. Temperatures remain in GK
 and rates in cm³ mol⁻¹ s⁻¹. A missing channel output is reported; the optimizer
 does not substitute another ejectile's rate. This selection does not cause TALYS
 to generate rate files that the installed version does not support.
+
+### Exclusive versus binary observable
+
+A TESSERACT truth's σ(α,p) counts every first-emitted proton (the binary cross
+section). By default the fitter compares it with TALYS's `ap.tot`, the exclusive
+(α,p) channel, which loses the protons that feed residual states that emit a
+second proton, giving (α,2p). Above E_cm ≈ 3–4.5 MeV that loss grows to ×4.5–8
+near 10 MeV. The fit then distorts the residual level density, or under an
+evaluator box other parameters, to make it up. TALYS's `astrorate.p` is
+residual production, which is also the exclusive rate: ×0.84 of binary for 22Mg
+at T9 3.
+
+For fit-versus-truth studies set
+
+```ini
+[talys]
+fit_observable = binary
+# fit_rate_source = astrorate_binary_corrected   (the default with binary)
+xseps = 1.e-20
+```
+
+The fit then reads the `proton` column of `binary.tot`, chosen by header name.
+The primary rate is TALYS's astrorate × ⟨σv⟩_binary/⟨σv⟩_excl, from one extra TALYS
+run at the best fit. `fit_rate_source = integrate` instead integrates the fitted
+cross section directly. It reproduces astrorate to < 1 % at T9 ≥ 0.5, but it is
+low by 2–5 % at T9 0.15–0.3 and worse below. The default
+(`fit_observable = exclusive`, `fit_rate_source = astrorate`) is unchanged. A
+proton-detecting experiment is not automatically binary: inclusive detection
+measures proton production, and gated detection measures partial cross
+sections. Details and the saved fields are in
+[configuration](configuration.md#talys).
 
 ### TALYS fit objective, priors and diagnostics
 

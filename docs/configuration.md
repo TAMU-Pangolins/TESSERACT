@@ -295,6 +295,83 @@ log-posterior up to a constant); chi^2/dof is reported and written as
 `prior_rel_std * max(|x0|, prior_abs_floor)` per parameter, unless the
 parameter's line or `fit_constraints` sets its own width (below).
 
+**Fitted observable (`fit_observable`) and rate (`fit_rate_source`).**
+
+TALYS writes two different (α,p) cross sections, and a RatesMC truth matches
+only one of them:
+
+- `ap.tot` (and `xs010000.tot`) is the **exclusive** (α,p) channel: one proton
+  followed only by γ rays.
+- `binary.tot` (column `proton`) is the **binary** cross section: every
+  first-emitted proton, whatever the residual nucleus does next. For the
+  2026-12-15 22Mg, 18Ne and 30S runs, ap.tot plus the (α,2p) channel
+  (`xs020000.tot`) equals binary to 1 %.
+
+A TESSERACT truth sums the proton width over every residual final state,
+including states above the residual's own proton threshold, so its σ(α,p) is
+the binary cross section. Protons that feed the residual continuum are
+re-emitted as (α,2p) and drop out of ap.tot. Above E_cm ≈ 3 MeV (22Mg),
+4 MeV (18Ne) and 4.5 MeV (30S) the exclusive/binary ratio falls, to 0.13–0.24 at
+10 MeV. Truth/ap.tot therefore reaches ×4.5–8.3 near 10 MeV, while truth/binary
+stays ×0.86–1.25 from 3 to 10 MeV. Fitted against ap.tot, the fit can raise
+ap.tot only by switching (α,2p) off. It does that by lowering the residual
+level density (T_res pinned at its bound), or, inside an evaluator box, by
+moving other parameters.
+
+`fit_observable = exclusive` (the default, unchanged) reads the exclusive file
+described under `talys_xs_file`. `fit_observable = binary` reads the column of
+`binary.tot` named for the ejectile (`proton`, `alpha`, `gamma`, ...), found by
+its header and not by position. Column 2 of binary.tot is γ, so
+`talys_xs_file = binary.tot` is rejected: it would silently fit (α,γ). The fitter
+adds `filetotal y` to talys.inp unless `[talys]` sets `filetotal`, because
+TALYS writes binary.tot only with that flag. A missing binary.tot or column
+stops the fit with an error. The TALYS energies, frame conversion and bin
+averaging are the same for both observables.
+
+Binary is the quantity a RatesMC first-emission truth, and Hauser–Feshbach
+rate libraries, mean. A proton-detecting measurement is not automatically
+binary: inclusive detection gives proton production (two protons per (α,2p)
+event), and p0/p1 gating gives partial cross sections.
+
+TALYS's `astrorate.p` is computed from residual production (25Al for
+α + 22Mg), which is the exclusive rate. `fit_rate_source` selects the rate
+saved as the primary best-fit rate:
+
+- `astrorate`: astrorate.<ejectile> as written. This is the default with
+  `fit_observable = exclusive`.
+- `astrorate_binary_corrected`: astrorate × ⟨σv⟩_binary / ⟨σv⟩_excl. Both ⟨σv⟩
+  are integrated the same way from binary.tot and ap.tot of one extra TALYS run
+  at the best fit, so the integration error at low T9 cancels in the ratio and
+  TALYS's own low-T rate is kept. This is the default with
+  `fit_observable = binary`. For 22Mg at x0 the factor is ×1.00 at T9 ≤ 0.5,
+  ×1.01 at T9 1, ×1.08 at T9 2 and ×1.19 at T9 3.
+- `integrate`: the Maxwellian integral of the fitted observable from that
+  same run, N_A⟨σv⟩ = 3.7318e10 / sqrt(μ T9³) ∫ E σ exp(−11.6045 E/T9) dE
+  (E c.m. in MeV, σ in b, μ in u, target in its ground state like `astrogs y`).
+  ln σ is interpolated linearly in E onto 20000 points and integrated with the
+  trapezoid rule, the convention of the round-1A closure check. For the
+  production 22Mg x0 run, astrorate / integral of ap.tot is 1.008 at T9 0.5
+  and within 0.4 % at T9 0.6–10. At low T9 this inherits TALYS's self-closure
+  failure: the ratio is 1.012 at T9 0.4, 1.019 at 0.3, 1.037 at 0.2 and
+  1.05 at 0.15, and larger (×1.8–8) at T9 ≤ 0.1.
+
+The integration run uses the fitted TALYS grid extended down to
+`rate_integrate_emin`. Nothing below the first positive σ is added, so the
+integral is low wherever the Gamow window reaches below the grid or below the
+energy where TALYS sets σ to zero (σ < `xseps`). For α + 22Mg with
+`xseps = 1.e-20` that is 0.42 MeV, whatever `rate_integrate_emin`. Cutting σ
+at 0.5 MeV instead lowers the integral by ×0.96 at T9 0.3, ×0.87 at 0.25 and
+×0.59 at 0.2. Cutting it at 0.7 MeV lowers it by ×0.83 at T9 0.4 and ×0.96 at
+0.5. The binary-corrected rate is much less sensitive, because the cut-off
+affects both integrals alike and the factor is 1 at low T9. Set `xseps = 1.e-20`;
+the fitter warns with `integrate` or `astrorate_binary_corrected` when xseps is
+larger than 1e-15.
+
+Recommended for comparison with RatesMC truths: `fit_observable = binary`,
+which makes `astrorate_binary_corrected` the rate. Use `integrate` as a
+cross-check, at T9 ≥ 0.5 only. Every rate that a mode computes is saved (see the
+npz fields below). `astrorate` mode needs no extra TALYS run.
+
 **Data term (`fit_objective`).**
 
 - `log` (default, unchanged): chi^2 = Σ [(ln y − ln m)/r]², with y the data,
@@ -379,7 +456,12 @@ E0 13 25    -1.328  -5.0   5.0   box_abs=1.0  prior_abs=0.5
 | `fit_constraints` | `none` | `evaluator`: preset bounds and priors per TALYS keyword. See above. |
 | `prior_rel_std` | `0.15` | Relative prior width for parameters without their own; `0` disables it. |
 | `prior_abs_floor` | `0.01` | Floor on \|x0\| in the prior width. |
-| `talys_xs_file` | unset | TALYS output file to read. Otherwise `<proj><ejec>.tot` (e.g. `ap.tot`), then the exclusive-channel `xsNNNNNN.tot` (e.g. `xs010000.tot` for (a,p), requested with `channels = y` and `filechannels = y`). The rate is read from `astrorate.<ejectile>`. |
+| `talys_xs_file` | unset | Exclusive-channel TALYS output file to read (with `fit_observable = exclusive` only; `binary.tot` is rejected). Otherwise `<proj><ejec>.tot` (e.g. `ap.tot`), then the exclusive-channel `xsNNNNNN.tot` (e.g. `xs010000.tot` for (a,p), requested with `channels = y` and `filechannels = y`). The TALYS rate is read from `astrorate.<ejectile>`. |
+| `fit_observable` | `exclusive` | `exclusive`: the channel file above. `binary`: the ejectile's column of `binary.tot` (first emission). Use `binary` against RatesMC truths. See above. |
+| `fit_rate_source` | `astrorate` (`astrorate_binary_corrected` with `fit_observable = binary`) | Primary best-fit rate: `astrorate` (TALYS, exclusive), `astrorate_binary_corrected` (TALYS × ⟨σv⟩_binary/⟨σv⟩_excl), or `integrate` (Maxwellian integral of the fitted observable). The last two cost one more TALYS run. See above. |
+| `rate_integrate_emin` | `0.1` | Lowest energy (MeV, exp_file frame) of the integration run. |
+| `rate_integrate_emax` | top of the fitted grid | Highest energy (MeV, exp_file frame) of the integration run. `fit_rate_integrated_tail` records how much σ above it could add. |
+| `rate_integrate_step` | `talys_grid_step`, else `0.05` | Spacing (MeV, exp_file frame) of the integration run. It is widened if needed to stay within 500 energies, below TALYS's limit of 600. |
 | `method` | `Powell` | `Powell`, `Nelder-Mead` (scipy `minimize`), or `least_squares` (also `lsq`, `trf`). |
 | `maxiter` | `250` | Iteration (minimize) or evaluation (least_squares) limit. |
 | `xtol`, `ftol` | `1e-3`, `1e-3` | Tolerances; Nelder-Mead uses `xatol`/`fatol` (default: `xtol`/`ftol`). |
@@ -443,6 +525,27 @@ Since 2026-12-06 they also include:
 - `param_x0`, `param_lo` and `param_hi`: the bounds used.
 - `at_lower_bound` and `at_upper_bound`: within 1 % of the range.
 - `bound_distance`: the distance to the nearer bound as a fraction of the range.
+
+Since 2026-12-15 they also include:
+
+- `fit_observable` (`exclusive` or `binary`), `fit_rate_source`, and
+  `fit_rate_primary`. The last names the npz key of the primary rate, which is
+  also stored in `x_rate` / `y_best_rate`, so older readers get it unchanged.
+- `x_rate_astro` and `fit_rate_astro`: TALYS's astrorate (exclusive), in every
+  mode.
+- With `integrate` or `astrorate_binary_corrected`, on the `x_rate`
+  temperatures: `fit_rate_integrated` and `fit_rate_integrated_tail`,
+  `fit_rate_binary_factor`, `fit_rate_binary_corrected`, `rate_integrate_emin`
+  and `rate_integrate_emax` (c.m. MeV), and the integration run's cross
+  sections `x_xs_integrate`, `y_xs_integrate` (fitted observable),
+  `y_xs_integrate_exclusive` and `y_xs_integrate_binary`.
+
+`talys_optimization.out` gains `Observable` and `Rate source` lines. Its rate
+table is the primary rate. The study-analysis readers (`readers.read_fit`) and
+`plot_talys_results_new.py` use the key named by `fit_rate_primary`, then
+`fit_rate_integrated`, then `y_best_rate`. Files written before these fields
+existed are read as exclusive / astrorate. `fits.csv` gains `observable` and
+`rate_source` columns.
 - `jacobian`: the final Jacobian of the residual vector. Its rows are the fit
   bins in mask order, then one prior row per parameter when there is a prior.
   A covariance follows as (JᵀJ)⁻¹.

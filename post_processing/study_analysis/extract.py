@@ -113,7 +113,7 @@ def extract(arms, targets, out_dir, runs=100, t9s=DEFAULT_T9, settings=None, pac
         ws.writerow(['arm', 'target', 'run', 'E_MeV', 'J', 'l', 'theta2', 'theta2_before', 'match']
                     + [f'f_{c}' for c in tcols])
         wf.writerow(['arm', 'target', 'setting', 'run', 'status', 'e_lo', 'chi2'] + [f'fit_{c}' for c in tcols]
-                    + ['sigma_floor', 'objective', 'n_at_bound'])
+                    + ['sigma_floor', 'objective', 'n_at_bound', 'observable', 'rate_source'])
         for short, tag, reaction in targets:
             for arm, study in arms.items():
                 res_dir = Path(study) / tag / 'resonances' / reaction
@@ -167,7 +167,8 @@ def extract(arms, targets, out_dir, runs=100, t9s=DEFAULT_T9, settings=None, pac
                         fit = readers.read_fit(npz[0], t9s)
                         wf.writerow([arm, short, setting, j, fit['status'], _fmt(fit['e_lo']), _fmt(fit['chi2'])]
                                     + [_fmt(fit['fit'][t]) for t in t9s]
-                                    + [_fmt(fit['sigma_floor']), fit['objective'], _fmt(fit['n_at_bound'])])
+                                    + [_fmt(fit['sigma_floor']), fit['objective'], _fmt(fit['n_at_bound']),
+                                       fit['observable'], fit['rate_source']])
                         n_fit += fit['status'] == 'ok'
                 for fh in (ft, fs, ff):
                     fh.flush()

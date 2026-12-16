@@ -7,6 +7,19 @@ tesseract.in by minimising a fit objective for the configured reaction: chi2 in
 ln(sigma) (fit_objective = log, the default), a quasi-likelihood chi2 with a
 fixed per-bin scale (quasi_likelihood) or a Gamma-GLM deviance
 (gamma_deviance), plus a Gaussian prior.
+
+The fitted observable (fit_observable) is TALYS's exclusive channel file
+(exclusive, the default: e.g. ap.tot, one ejectile followed only by gammas)
+or the binary first-emission cross section from binary.tot (binary). Compare
+with a RatesMC truth using binary: the truth counts every first-emitted
+ejectile, including those that feed residual states which decay by a second
+particle, and those are missing from ap.tot (ap.tot + (a,2p) = binary).
+The best-fit rate (fit_rate_source) is TALYS's astrorate.<ejectile>
+(astrorate; TALYS computes it from residual production, so it is the
+exclusive rate), that rate times <sigma v>_binary / <sigma v>_exclusive from
+binary.tot and ap.tot of one run (astrorate_binary_corrected, the default
+with fit_observable = binary), or the Maxwellian integral of the fitted
+observable (integrate).
 Three optimisers are available via method = ... in [talys]:
 
     Powell         scipy.optimize.minimize, derivative-free (default)
@@ -55,6 +68,8 @@ _SCRIPT_KEYS = frozenset({
     'rate_xmin', 'rate_xmax', 'plot_log_y_xs', 'plot_log_y_rate',
     'talys_output_dir', 'exp_energy_frame', 'talys_xs_file', 'talys_points_per_bin', 'exp_bin_width',
     'talys_grid_step', 'fit_objective', 'fit_constraints', 'final_jacobian',
+    'fit_observable', 'fit_rate_source', 'rate_integrate_emin', 'rate_integrate_emax',
+    'rate_integrate_step',
     # least_squares-only settings
     'gtol', 'lsq_diff_step', 'lsq_workers',
 })
@@ -64,6 +79,60 @@ _LSQ_METHODS = frozenset({'least_squares', 'least-squares', 'lsq', 'trf'})
 
 FLOOR = 1e-12
 BIG   = 1e99
+
+
+class TalysOutputError(RuntimeError):
+    """A TALYS output the configuration requires is absent or lacks the needed
+    column. Raised instead of scoring the point as a failed run: the fit must
+    stop, because no parameter value can produce the output."""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Fitted observable and rate source
+# ─────────────────────────────────────────────────────────────────────────────
+FIT_OBSERVABLES = ('exclusive', 'binary')
+RATE_SOURCES    = ('astrorate', 'integrate', 'astrorate_binary_corrected')
+
+# binary.tot column names (TALYS parname) for each ejectile symbol.
+_BINARY_COLUMNS = {'g': 'gamma', 'n': 'neutron', 'p': 'proton', 'd': 'deuteron',
+                   't': 'triton', 'h': 'helium-3', 'a': 'alpha'}
+
+# TALYS 1.95 astrorate.* temperatures (GK). The integrated rate uses the
+# astrorate grid when that file exists and this list otherwise.
+TALYS_ASTRO_T9 = np.array([
+    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5,
+    0.6, 0.7, 0.8, 0.9, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0])
+
+# N_A<sigma v> = RATE_CONSTANT / sqrt(mu T9^3) * int E sigma exp(-E/kT) dE with
+# E in MeV (c.m.), sigma in barn, mu in u: the convention of the round-1A
+# closure check, which reproduced astrorate.p to < 1 % at T9 >= 0.5.
+RATE_CONSTANT = 3.7318e10
+GK_PER_MEV    = 11.6045          # 1/k in GK/MeV
+RATE_INTEGRATE_EMIN = 0.1        # MeV (exp_file frame), lowest TALYS energy for the integral
+RATE_INTEGRATE_STEP = 0.05       # MeV, default grid step when talys_grid_step is unset
+RATE_INTEGRATE_POINTS = 20000    # log-linear interpolation points for the trapezoid
+RATE_INTEGRATE_MAX_ENERGIES = 500  # TALYS 1.95 accepts at most 600 incident energies
+
+
+def fit_observable(script: dict) -> str:
+    """'exclusive' (default) or 'binary', from fit_observable in [talys]."""
+    value = str(script.get('fit_observable') or 'exclusive').strip().lower()
+    if value not in FIT_OBSERVABLES:
+        raise ValueError(f"fit_observable must be one of {FIT_OBSERVABLES}, got {value!r}")
+    return value
+
+
+def fit_rate_source(script: dict) -> str:
+    """
+    fit_rate_source in [talys]: 'astrorate', 'integrate' or
+    'astrorate_binary_corrected'. Unset, it is astrorate_binary_corrected
+    with fit_observable = binary and astrorate otherwise.
+    """
+    default = 'astrorate_binary_corrected' if fit_observable(script) == 'binary' else 'astrorate'
+    value = str(script.get('fit_rate_source') or default).strip().lower()
+    if value not in RATE_SOURCES:
+        raise ValueError(f"fit_rate_source must be one of {RATE_SOURCES}, got {value!r}")
+    return value
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -383,6 +452,22 @@ def load_config(tesseract_path: str) -> dict:
     # Multiply an exp_file energy by this to get the TALYS (lab) energy.
     exp_to_lab = (m_targ + m_proj) / m_targ if frame == 'cm' else 1.0
 
+    # Fail at start-up, not after the first TALYS run, on an invalid choice.
+    observable = fit_observable(script_cfg)
+    fit_rate_source(script_cfg)
+    if os.path.basename(str(script_cfg.get('talys_xs_file', ''))) == 'binary.tot':
+        # The exclusive reader takes column 2, which in binary.tot is gamma:
+        # it would silently fit (a,g). binary.tot is read by column name.
+        raise ValueError("talys_xs_file = binary.tot would read its gamma column; "
+                         "set fit_observable = binary instead")
+    if observable == 'binary':
+        if script_cfg.get('talys_xs_file'):
+            raise ValueError("talys_xs_file selects an exclusive-channel file; it cannot be "
+                             "combined with fit_observable = binary (which reads binary.tot)")
+        if str(talys_fixed.get('filetotal', 'y')).strip().lower().startswith('n'):
+            raise ValueError("fit_observable = binary reads binary.tot, which TALYS only "
+                             "writes with filetotal y; remove 'filetotal n' from [talys]")
+
     return {
         'basics':      basics,
         'talys_fixed': talys_fixed,
@@ -395,6 +480,10 @@ def load_config(tesseract_path: str) -> dict:
         'residual':    residual,
         'A_res':       int(basics['residual_A']),
         '_exp_to_lab': exp_to_lab,
+        # Multiply an exp_file energy by this to get the c.m. energy.
+        '_exp_to_cm':  exp_to_lab * m_targ / (m_targ + m_proj),
+        # Reduced mass (u) for the Maxwellian rate integral.
+        '_mu_u':       m_proj * m_targ / (m_proj + m_targ),
     }
 
 
@@ -449,6 +538,11 @@ def write_talys_files(
         if key == 'strucpath' and structure_path:
             continue
         lines.append(f"{key} {val}\n")
+    # binary.tot is written only with filetotal y. TALYS sets it by default for
+    # more than one incident energy, but not for a single energy.
+    wants_binary = fit_observable(cfg.get('script', {})) == 'binary' or cfg.get('_request_binary')
+    if wants_binary and 'filetotal' not in cfg['talys_fixed']:
+        lines.append("filetotal y\n")
 
     # Optimisation parameters (prefix carries keyword + qualifiers)
     for op, val in zip(cfg['opt_params'], opt_values):
@@ -528,6 +622,66 @@ def read_ap_tot(workdir: str, cfg: Optional[dict] = None) -> Optional[Tuple[np.n
         return None
 
 
+def _binary_header(path: str) -> List[str]:
+    """Column names from binary.tot's last '#' line before the data ('E', 'gamma', ...)."""
+    header = None
+    with open(path) as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if not stripped.startswith('#'):
+                break
+            words = stripped.lstrip('#').split()
+            if words and words[0] == 'E':
+                header = words
+    if header is None:
+        raise TalysOutputError(f"{path} has no '#    E  gamma  neutron ...' column header")
+    return header
+
+
+def read_binary_tot(workdir: str, cfg: dict) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Read the binary (first-emission) cross section of cfg's ejectile from binary.tot.
+
+    Returns (lab energy in MeV, sigma in mb). The column is found by its
+    header name (TALYS parname: proton for p, alpha for a, ...), not by
+    position. A missing binary.tot, header or column raises TalysOutputError,
+    since every parameter value would fail the same way; unreadable or
+    nonfinite values return None, scored as a failed TALYS run like ap.tot.
+    """
+    path = os.path.join(workdir, 'binary.tot')
+    if not os.path.isfile(path):
+        raise TalysOutputError(
+            f"fit_observable = binary, but TALYS wrote no binary.tot in {workdir}. TALYS writes it "
+            "with filetotal y (set automatically unless [talys] sets filetotal).")
+    column = _BINARY_COLUMNS.get(cfg['ejec'])
+    if column is None:
+        raise ValueError(f"Unsupported TALYS ejectile for binary.tot: {cfg['ejec']!r}")
+    header = _binary_header(path)
+    if column not in header:
+        raise TalysOutputError(f"{path} has no {column!r} column; its header is {header}")
+    index = header.index(column)
+    try:
+        df = pd.read_csv(path, sep=r"\s+", comment="#", header=None)
+        if df.shape[1] != len(header):
+            raise ValueError(f'{df.shape[1]} columns for a {len(header)}-column header')
+        x = df.iloc[:, 0].to_numpy(dtype=float)
+        y = df.iloc[:, index].to_numpy(dtype=float)
+        if np.any(~np.isfinite(x)) or np.any(~np.isfinite(y)):
+            raise ValueError('nonfinite energy or cross section')
+        return x, y
+    except Exception as exc:
+        print(f"[TALYS] Invalid cross-section output {path}: {exc}", flush=True)
+        return None
+
+
+def read_channel_xs(workdir: str, cfg: dict) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """The fitted observable in the TALYS lab frame: read_ap_tot (exclusive) or read_binary_tot."""
+    if fit_observable(cfg.get('script', {})) == 'binary':
+        return read_binary_tot(workdir, cfg)
+    return read_ap_tot(workdir, cfg)
+
+
 def read_astrorate(workdir: str, cfg: Optional[dict] = None) -> Optional[Tuple[np.ndarray, np.ndarray]]:
     """Read astrorate.<ejectile> as (temperature in GK, rate in cm^3 mol^-1 s^-1).
 
@@ -599,7 +753,7 @@ def run_talys_get_xs(
     wd = tempfile.mkdtemp(prefix="talys_xs_")
     try:
         inp = write_talys_files(wd, opt_values, cfg, astro="n", astrogs="n")
-        return _ap_tot_in_exp_frame(read_ap_tot(wd, cfg), cfg) if run_talys(wd, inp) else None
+        return _ap_tot_in_exp_frame(read_channel_xs(wd, cfg), cfg) if run_talys(wd, inp) else None
     finally:
         _cleanup_workdir(wd)
 
@@ -613,9 +767,251 @@ def run_talys_get_rate(
         inp = write_talys_files(wd, opt_values, cfg, astro="y", astrogs="y")
         if not run_talys(wd, inp):
             return None, None
-        return read_astrorate(wd, cfg), _ap_tot_in_exp_frame(read_ap_tot(wd, cfg), cfg)
+        try:
+            xs = read_channel_xs(wd, cfg)
+        except TalysOutputError as exc:
+            # Astro mode chooses its own energies; its cross section is not
+            # used for the fit, so a missing file must not cost the rate.
+            print(f"[TALYS] astro run: {exc}", flush=True)
+            xs = None
+        return read_astrorate(wd, cfg), _ap_tot_in_exp_frame(xs, cfg)
     finally:
         _cleanup_workdir(wd)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Rate from the Maxwellian integral of the fitted cross section
+# ─────────────────────────────────────────────────────────────────────────────
+def maxwellian_rate(e_cm, sigma_mb, t9, mu: float, n_points: int = RATE_INTEGRATE_POINTS):
+    """
+    N_A<sigma v> (cm^3 mol^-1 s^-1) at each T9 from sigma (mb) at c.m.
+    energies e_cm (MeV), and the fraction of the integral an energy above the
+    grid would add if sigma stayed at its last value.
+
+    The round-1A closure convention: ln(sigma) is interpolated linearly in E
+    onto n_points energies from the first grid energy (at least 1 keV) to the
+    last; sigma is zero below the first positive value, and zeros between
+    positive values are bridged; the trapezoid rule integrates
+    E sigma exp(-E/kT). Nothing below the grid is added, so the rate is low
+    wherever the Gamow window reaches below the first positive sigma.
+    Fewer than two positive values give NaN.
+    """
+    from scipy.integrate import trapezoid
+
+    e = np.asarray(e_cm, dtype=float)
+    y = np.asarray(sigma_mb, dtype=float)
+    t9 = np.atleast_1d(np.asarray(t9, dtype=float))
+    ok = np.isfinite(e) & np.isfinite(y)
+    e, y = e[ok], y[ok]
+    order = np.argsort(e)
+    e, y = e[order], y[order]
+    positive = y > 0.0
+    if positive.sum() < 2:
+        return np.full(len(t9), np.nan), np.full(len(t9), np.nan)
+    fine = np.linspace(max(e[0], 1e-3), e[-1], int(n_points))
+    log_sigma = np.interp(fine, e[positive], np.log(y[positive]), left=-np.inf,
+                          right=np.log(y[positive][-1]))
+    sigma_b = np.exp(log_sigma) * 1e-3
+    rate = np.empty(len(t9))
+    tail = np.empty(len(t9))
+    with np.errstate(over='ignore', under='ignore'):
+        for i, t in enumerate(t9):
+            kt = t / GK_PER_MEV
+            body = trapezoid(fine * sigma_b * np.exp(-fine / kt), fine)
+            # int_Emax^inf E exp(-E/kT) dE = kT (Emax + kT) exp(-Emax/kT)
+            above = sigma_b[-1] * kt * (fine[-1] + kt) * np.exp(-fine[-1] / kt)
+            rate[i] = RATE_CONSTANT / np.sqrt(mu * t ** 3) * body
+            tail[i] = above / (body + above) if body + above > 0.0 else 0.0
+    return rate, tail
+
+
+def integration_energies(cfg: dict) -> np.ndarray:
+    """
+    Energies (exp_file frame, like the data and talys_grid_step) for the
+    integration run: the fitted TALYS grid extended down to
+    rate_integrate_emin (default 0.1 MeV), spaced rate_integrate_step
+    (default talys_grid_step, else 0.05 MeV), up to rate_integrate_emax
+    (default the top of the fitted grid).
+    """
+    script = cfg['script']
+    fitted = np.asarray(cfg['_talys_E_cm'] if '_talys_E_cm' in cfg else cfg['_x_exp'], dtype=float)
+    lo = float(script.get('rate_integrate_emin') or RATE_INTEGRATE_EMIN)
+    hi = float(script.get('rate_integrate_emax') or np.max(fitted))
+    step = float(script.get('rate_integrate_step') or script.get('talys_grid_step')
+                 or RATE_INTEGRATE_STEP)
+    if not (0.0 < lo < hi) or step <= 0.0:
+        raise ValueError(f"invalid integration grid: {lo:g}-{hi:g} MeV, step {step:g} MeV")
+    n = max(int(np.ceil((hi - lo) / step - 1e-9)), 1)
+    # A finer step than TALYS can take is widened to fit its energy limit.
+    n = min(n, RATE_INTEGRATE_MAX_ENERGIES - 1)
+    return np.linspace(lo, hi, n + 1)
+
+
+def run_talys_integration_xs(opt_values: np.ndarray, cfg: dict):
+    """
+    TALYS (astro n) at opt_values on integration_energies, asking for
+    binary.tot as well. Returns None if TALYS failed, else
+    {'energy': exp-frame energies, 'exclusive': ap.tot sigma or None,
+    'binary': binary.tot sigma or None}, both observables from this one run.
+    A missing or unreadable file gives None for that observable (with the
+    reason under 'binary_error' for binary.tot).
+    """
+    run_cfg = dict(cfg)
+    run_cfg['_talys_E_cm'] = integration_energies(cfg)
+    run_cfg['_request_binary'] = True
+    wd = tempfile.mkdtemp(prefix="talys_int_")
+    try:
+        inp = write_talys_files(wd, opt_values, run_cfg, astro="n", astrogs="n")
+        if not run_talys(wd, inp):
+            return None
+        out = {'energy': None, 'exclusive': None, 'binary': None, 'binary_error': None}
+        for name, reader in (('exclusive', read_ap_tot), ('binary', read_binary_tot)):
+            try:
+                xy = _ap_tot_in_exp_frame(reader(wd, cfg), cfg)
+            except TalysOutputError as exc:
+                out['binary_error'] = str(exc)
+                xy = None
+            if xy is None:
+                continue
+            if out['energy'] is None:
+                out['energy'] = np.asarray(xy[0], dtype=float)
+            elif len(xy[0]) != len(out['energy']) or not np.allclose(xy[0], out['energy']):
+                raise TalysOutputError(f"ap.tot and binary.tot energies differ in {wd}")
+            out[name] = np.asarray(xy[1], dtype=float)
+        return out
+    finally:
+        _cleanup_workdir(wd)
+
+
+def binary_correction_factor(rate_binary, rate_exclusive):
+    """
+    <sigma v>_binary / <sigma v>_exclusive per temperature. Where both
+    integrals vanish (far below the Gamow window of the grid) the factor is
+    1, since the exclusive and binary cross sections coincide at low energy;
+    a zero exclusive integral with a nonzero binary one gives NaN.
+    """
+    b = np.asarray(rate_binary, dtype=float)
+    e = np.asarray(rate_exclusive, dtype=float)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        factor = np.where(e > 0.0, b / e, np.nan)
+    return np.where((e == 0.0) & (b == 0.0), 1.0, factor)
+
+
+def integrated_rate_record(opt_values: np.ndarray, cfg: dict, astro=None):
+    """
+    Rates from one integration run at opt_values (see run_talys_integration_xs),
+    on the astrorate temperatures (TALYS_ASTRO_T9 without them).
+
+    Returns (T9, info). info holds the npz fields (any may be absent when an
+    input is missing):
+      fit_rate_integrated        Maxwellian integral of the fitted observable;
+      fit_rate_integrated_tail   the part missing above the grid if sigma
+                                 stayed at its last value;
+      fit_rate_binary_factor     <sigma v>_binary / <sigma v>_exclusive, both
+                                 integrated the same way from binary.tot and
+                                 ap.tot of this run, so the low-T integration
+                                 error cancels;
+      fit_rate_binary_corrected  astrorate x fit_rate_binary_factor: TALYS's
+                                 residual-production (exclusive) rate turned
+                                 into the binary (first-emission) rate;
+      rate_integrate_emin/emax   integration limits (c.m. MeV);
+      x_xs_integrate, y_xs_integrate, y_xs_integrate_exclusive,
+      y_xs_integrate_binary      the integrated cross sections (exp frame).
+    """
+    t9 = np.asarray(astro[0], dtype=float) if astro is not None else TALYS_ASTRO_T9.copy()
+    out = run_talys_integration_xs(opt_values, cfg)
+    if out is None or out['energy'] is None:
+        print("\nWARNING: TALYS failed on the integration grid; no integrated rate.", flush=True)
+        return t9, {}
+    energies = out['energy']
+    e_cm = energies * cfg['_exp_to_cm']
+    info = {'rate_integrate_emin': float(e_cm[0]), 'rate_integrate_emax': float(e_cm[-1]),
+            'x_xs_integrate': energies}
+    rates = {}
+    for name in ('exclusive', 'binary'):
+        if out[name] is not None:
+            info[f'y_xs_integrate_{name}'] = out[name]
+            rates[name] = maxwellian_rate(e_cm, out[name], t9, cfg['_mu_u'])
+    observable = fit_observable(cfg['script'])
+    if observable in rates:
+        info['y_xs_integrate'] = out[observable]
+        info['fit_rate_integrated'], info['fit_rate_integrated_tail'] = rates[observable]
+    elif out['binary_error']:
+        print(f"\nWARNING: {out['binary_error']}", flush=True)
+    if 'exclusive' in rates and 'binary' in rates:
+        factor = binary_correction_factor(rates['binary'][0], rates['exclusive'][0])
+        info['fit_rate_binary_factor'] = factor
+        if astro is not None:
+            info['fit_rate_binary_corrected'] = np.asarray(astro[1], dtype=float) * factor
+    elif out['binary_error']:
+        print(f"\nWARNING: no binary correction factor: {out['binary_error']}", flush=True)
+    return t9, info
+
+
+# npz key of the primary rate (copied into x_rate / y_best_rate) per fit_rate_source.
+RATE_PRIMARY = {'astrorate': 'fit_rate_astro', 'integrate': 'fit_rate_integrated',
+                'astrorate_binary_corrected': 'fit_rate_binary_corrected'}
+RATE_LABELS  = {'astrorate': 'TALYS best-fit rate (exclusive)',
+                'integrate': 'Integrated best-fit cross section',
+                'astrorate_binary_corrected': 'TALYS rate x binary/exclusive'}
+
+
+def observable_description(cfg: dict) -> str:
+    """The TALYS output the fit reads, e.g. 'binary.tot column proton' or 'ap.tot'."""
+    ejectile = cfg.get('ejec', '?')
+    if fit_observable(cfg.get('script', {})) == 'binary':
+        return f"binary.tot column {_BINARY_COLUMNS.get(ejectile, ejectile)}"
+    try:
+        return talys_cross_section_candidates(cfg)[0]
+    except (KeyError, ValueError):
+        return 'exclusive channel file'
+
+
+def best_fit_rates(opt_values: np.ndarray, cfg: dict):
+    """
+    The best-fit rate per fit_rate_source: (T9, rate, info), empty arrays
+    when it could not be computed.
+
+    TALYS's astrorate.<ejectile> (residual production, i.e. the exclusive
+    rate) is computed in every mode and saved as x_rate_astro /
+    fit_rate_astro. The integrate and astrorate_binary_corrected modes also
+    run TALYS once on the integration grid and save every rate
+    integrated_rate_record gives, whichever is primary.
+    astrorate_binary_corrected needs both astrorate and binary.tot, and
+    raises TalysOutputError if binary.tot is missing.
+    """
+    source = fit_rate_source(cfg['script'])
+    astro, _ = run_talys_get_rate(opt_values, cfg)
+    if astro is None:
+        print(f"\nWARNING: TALYS failed to produce astrorate.{cfg['ejec']} at best fit.")
+    empty = (np.array([]), np.array([]))
+    x_astro, y_astro = astro if astro is not None else empty
+    info = {'x_rate_astro': x_astro, 'fit_rate_astro': y_astro}
+    if source == 'astrorate':
+        return x_astro, y_astro, info
+    t9, extra = integrated_rate_record(opt_values, cfg, astro)
+    info.update(extra)
+    if (source == 'astrorate_binary_corrected' and astro is not None
+            and 'x_xs_integrate' in extra and 'fit_rate_binary_factor' not in extra):
+        raise TalysOutputError("fit_rate_source = astrorate_binary_corrected needs binary.tot and "
+                               "ap.tot from the integration run; one is missing.")
+    primary = info.get(RATE_PRIMARY[source])
+    if primary is None or not len(primary):
+        return np.array([]), np.array([]), info
+    return t9, np.asarray(primary, dtype=float), info
+
+
+def _low_precision_warning(cfg: dict) -> Optional[str]:
+    """A warning when xseps would zero the low-energy cross section the integral needs."""
+    try:
+        xseps = float(cfg['talys_fixed'].get('xseps', '1e-7'))
+    except ValueError:
+        return None
+    if xseps > 1e-15:
+        return (f"fit_rate_source = {fit_rate_source(cfg['script'])} with xseps = {xseps:g} mb: TALYS "
+                "sets smaller cross sections to zero, so integrated rates are low at low T9. "
+                "astro y uses 1e-17; set xseps 1.e-20 in [talys].")
+    return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1353,7 +1749,8 @@ def plot_best_fit_xs(cfg, x_exp, y_exp, x_t, y_t, params_best, y_err=None, out_d
     plt.close()
 
 
-def plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=None, out_dir="."):
+def plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=None, out_dir=".",
+                       label="TALYS best-fit rate"):
     script = cfg['script']
     xmin   = float(script.get('rate_xmin',       '0.0'))
     xmax   = float(script.get('rate_xmax',        '2.0'))
@@ -1361,7 +1758,7 @@ def plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=None, out_dir="."):
 
     sel = (x_rate >= xmin) & (x_rate <= xmax)
     plt.figure()
-    plt.plot(x_rate[sel], y_rate[sel], label="TALYS best-fit rate")
+    plt.plot(x_rate[sel], y_rate[sel], label=label)
 
     if ratesmc_xy is not None:
         x2, y2 = ratesmc_xy
@@ -1479,6 +1876,11 @@ def write_optimization_output(
         objective_value = info.get('objective', res.fun)
         if 'fit_objective' in info:
             lines.append(f"Data term   : {info['fit_objective']}\n")
+        if 'fit_observable' in info:
+            lines.append(f"Observable  : {info['fit_observable']} ({observable_description(cfg)})\n")
+        if 'fit_rate_source' in info:
+            lines.append(f"Rate source : {info['fit_rate_source']} "
+                         f"(rate table below = {info.get('fit_rate_primary', '')})\n")
         lines.append(f"Objective   : chi2 + prior = {objective_value:.6g} "
                      f"(chi2 = {info['chi2']:.6g}, prior = {info['prior']:.6g}, dof = {info['dof']})\n")
         if all(key in info for key in ['e_fit_min', 'talys_points_per_bin', 'bin_width']):
@@ -1629,9 +2031,13 @@ def fix_missing_rate(npz_path: str, cfg: dict, shared_out: str) -> str:
     """
     Recompute the reaction rate for one saved run, in place, if it's missing.
 
-    Only x_rate / y_best_rate are touched; x_exp, y_exp, y_err, x_xs, y_xs,
-    params_best and param_names are re-saved exactly as loaded. No other
-    run's .npz or .out block is read or written.
+    Only the rate fields are touched (x_rate / y_best_rate and the
+    best_fit_rates fields: x_rate_astro, fit_rate_astro and, with
+    fit_rate_source = integrate, the integrated-rate fields); x_exp, y_exp,
+    y_err, x_xs, y_xs, params_best and param_names are re-saved exactly as
+    loaded. No other run's .npz or .out block is read or written. A file
+    saved with a different fit_observable or fit_rate_source than cfg is
+    skipped as a mismatch (files without them are exclusive / astrorate).
 
     Returns "skipped_has_rate", "fixed", "still_failed", or "param_mismatch".
     """
@@ -1650,18 +2056,30 @@ def fix_missing_rate(npz_path: str, cfg: dict, shared_out: str) -> str:
         )
         return "param_mismatch"
 
+    saved_settings = (str(data['fit_observable']) if 'fit_observable' in data else 'exclusive',
+                      str(data['fit_rate_source']) if 'fit_rate_source' in data else 'astrorate')
+    current_settings = (fit_observable(cfg['script']), fit_rate_source(cfg['script']))
+    if saved_settings != current_settings:
+        print(f"[fix-rates] {npz_path}: saved (fit_observable, fit_rate_source) {saved_settings} "
+              f"!= current {current_settings} — skipping.")
+        return "param_mismatch"
+
     params_best   = np.asarray(data['params_best'], dtype=float)
     run_cfg       = dict(cfg)                       # don't mutate caller's cfg
     run_cfg['_x_exp'] = np.asarray(data['x_exp'], dtype=float)
+    if current_settings[1] != 'astrorate' and len(np.asarray(data.get('x_xs', []))):
+        # The integration grid extends the fitted grid; take its top from the saved curve.
+        run_cfg['_talys_E_cm'] = np.asarray(data['x_xs'], dtype=float)
 
     print(f"[fix-rates] {npz_path}: re-running TALYS at saved best-fit params "
           f"{dict(zip(saved_names, params_best))} ...", flush=True)
-    rate_best, _ = run_talys_get_rate(params_best, run_cfg)
-    if rate_best is None:
-        print(f"[fix-rates] {npz_path}: TALYS still failed to produce astrorate.{cfg['ejec']}.")
+    x_rate, y_rate, rate_info = best_fit_rates(params_best, run_cfg)
+    if not len(x_rate):
+        print(f"[fix-rates] {npz_path}: TALYS still failed to produce the "
+              f"{current_settings[1]} rate.")
         return "still_failed"
 
-    x_rate, y_rate = rate_best
+    data.update(rate_info)
     data['x_rate']      = x_rate
     data['y_best_rate'] = y_rate
     atomic_savez(npz_path, **data)
@@ -1825,6 +2243,12 @@ def main():
     GRID_STEP = float(script['talys_grid_step']) if script.get('talys_grid_step') else None
     N_PER_BIN = int(script.get('talys_points_per_bin', default_points_per_bin(GRID_STEP)))
     talys_where = configure_talys_energies(cfg, x_exp, BIN_WIDTH, N_PER_BIN, GRID_STEP)
+    OBSERVABLE  = fit_observable(script)
+    RATE_SOURCE = fit_rate_source(script)
+    print(f"[talys_opt] observable: {OBSERVABLE} ({observable_description(cfg)}); "
+          f"best-fit rate: {RATE_SOURCE}")
+    if RATE_SOURCE != 'astrorate' and _low_precision_warning(cfg):
+        print(f"[talys_opt] WARNING: {_low_precision_warning(cfg)}")
     print(f"[talys_opt] data bins: width {BIN_WIDTH:g} MeV; TALYS {talys_where}; "
           f"fit window {_fit_window_text(E_FIT_MIN, E_FIT_MAX)}, data above {SIGMA_FLOOR:g} mb "
           f"({int(mask.sum())} of {len(mask)} bins)")
@@ -1835,7 +2259,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="talys_debug_") as wd:
             inp = write_talys_files(wd, X0_dbg, cfg, astro="n", astrogs="n")
             run_talys(wd, inp, verbose=True)
-            names = talys_cross_section_candidates(cfg)
+            names = (['binary.tot'] if OBSERVABLE == 'binary'
+                     else talys_cross_section_candidates(cfg))
             for name in names:
                 output_path = os.path.join(wd, name)
                 if os.path.isfile(output_path):
@@ -1943,20 +2368,22 @@ def main():
     # ── Reaction rate at best fit ─────────────────────────────────────────────
     x_rate: np.ndarray = np.array([])
     y_rate: np.ndarray = np.array([])
+    rate_info: dict = {}
     try:
-        rate_best, _ = run_talys_get_rate(params_best, cfg)
-        if rate_best is None:
-            print(f"\nWARNING: TALYS failed to produce astrorate.{cfg['ejec']} at best fit.")
-        else:
-            x_rate, y_rate = rate_best
+        x_rate, y_rate, rate_info = best_fit_rates(params_best, cfg)
+        if len(x_rate):
             rmc_path   = script.get('rates_mc_file', 'RatesMC.out')
             ratesmc_xy = read_ratesmc_file(rmc_path)
             if ratesmc_xy is None:
                 print(f"\nNOTE: {rmc_path} not found — it will not be plotted.")
             plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=ratesmc_xy,
-                               out_dir=run_dir)
+                               out_dir=run_dir, label=RATE_LABELS[RATE_SOURCE])
+    except TalysOutputError:
+        raise
     except Exception as exc:
         print(f"\nWARNING: Could not compute/plot reaction rate: {exc!r}")
+    fit_info.update(fit_observable=OBSERVABLE, fit_rate_source=RATE_SOURCE,
+                    fit_rate_primary=RATE_PRIMARY[RATE_SOURCE], **rate_info)
 
     # ── Write shared output file (flock-protected) and save .npz ─────────────
     write_optimization_output(cfg, res, params_best, x_t, y_t,

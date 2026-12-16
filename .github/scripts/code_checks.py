@@ -14,7 +14,8 @@ from documentation_changes import changed_paths
 TARGETED_TESTS = {
     'talys_opt_with_unc.py': ('test_talys_statistics.py', 'test_lab_to_cm.py',
                             'test_talys_output_selection.py', 'test_talys_fit_records.py',
-                            'test_talys_structure_path.py', 'test_talys_fit_objective.py'),
+                            'test_talys_structure_path.py', 'test_talys_fit_objective.py',
+                            'test_talys_observable.py'),
     'plot_talys_results_new.py': ('test_talys_statistics.py', 'test_analysis_selection.py'),
     'post_processing/plot_talys_results_new.py': ('test_talys_statistics.py', 'test_analysis_selection.py'),
     'post_processing/calc_gamow_window_cdf.py': ('test_gamow_window.py',),

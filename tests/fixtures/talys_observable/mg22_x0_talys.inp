@@ -1,0 +1,26 @@
+projectile a
+element mg
+mass 22
+energy energies.txt
+ldmodel 1
+alphaomp 6
+xseps 1.e-20
+transeps 1.e-20
+popeps 1.e-20
+outbasic y
+channels y
+filechannels y
+outdensity y
+filedensity y
+outtransenergy y
+outdecay y
+outpopulation y
+outlevels y
+T 13 25 2.167
+T 14 26 2.087
+E0 13 25 -1.328
+E0 14 26 0.211
+a 13 25 3.844
+a 14 26 4.263
+astro n
+astrogs n

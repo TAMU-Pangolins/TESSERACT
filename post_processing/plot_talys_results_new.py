@@ -252,6 +252,15 @@ def _load_npz_rate(path: str) -> tuple:
         return None, f"no rate table in talys_optimization.out; {name} unreadable ({exc})"
     x = data.get("x_rate")
     y = data.get("y_best_rate")
+    # Prefer the primary rate named in the npz (fit_rate_primary), then the
+    # rate integrated from the fitted cross section; y_best_rate holds the
+    # primary rate in files written since fit_rate_source existed.
+    keys = ([str(data["fit_rate_primary"])] if "fit_rate_primary" in data else []) + ["fit_rate_integrated"]
+    for key in keys:
+        preferred = data.get(key) if key.startswith("fit_rate_") else None
+        if preferred is not None and x is not None and len(preferred) and len(preferred) == len(x):
+            y = preferred
+            break
     if x is None or y is None:
         return None, f"no rate table in talys_optimization.out; {name} has no x_rate/y_best_rate"
     if not len(x):

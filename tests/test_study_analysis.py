@@ -412,6 +412,23 @@ class ReaderTest(unittest.TestCase):
                      at_lower_bound=np.array([True, False, False]), at_upper_bound=np.array([False, True, False]))
             fit = readers.read_fit(newer, (1.0,))
             self.assertEqual((fit['sigma_floor'], fit['objective'], fit['n_at_bound']), (1e-3, 'quasi_likelihood', 2.0))
+            self.assertEqual((fit['observable'], fit['rate_source']), ('exclusive', 'astro'))  # older npz
+            integrated = Path(d) / 'integrated.npz'
+            np.savez(integrated, x_rate=np.array([1.0, 2.0]), y_best_rate=np.array([2.0, 3.0]),
+                     fit_rate_integrated=np.array([4.0, 5.0]), fit_rate_astro=np.array([2.0, 3.0]),
+                     fit_observable='binary', fit_rate_source='integrate', x_exp=x_exp, y_exp=x_exp,
+                     e_fit_min=0.0, bin_width=0.2, chi2=1.0)
+            fit = readers.read_fit(integrated, (1.0, 2.0))
+            self.assertEqual(fit['fit'], {1.0: 4.0, 2.0: 5.0})      # the integrated rate is preferred
+            self.assertEqual((fit['observable'], fit['rate_source']), ('binary', 'integrated'))
+            primary = Path(d) / 'primary.npz'
+            np.savez(primary, x_rate=np.array([1.0, 2.0]), y_best_rate=np.array([6.0, 7.0]),
+                     fit_rate_binary_corrected=np.array([6.0, 7.0]), fit_rate_integrated=np.array([4.0, 5.0]),
+                     fit_rate_primary='fit_rate_binary_corrected', fit_observable='binary',
+                     x_exp=x_exp, y_exp=x_exp, e_fit_min=0.0, bin_width=0.2, chi2=1.0)
+            fit = readers.read_fit(primary, (1.0, 2.0))
+            self.assertEqual(fit['fit'], {1.0: 6.0, 2.0: 7.0})      # the named primary rate wins
+            self.assertEqual(fit['rate_source'], 'binary_corrected')
             broken = Path(d) / 'broken.npz'
             broken.write_bytes(b'not a zip')
             self.assertTrue(readers.read_fit(broken, (1.0,))['status'].startswith('unreadable'))
@@ -491,7 +508,7 @@ class FloorSystematicsTest(unittest.TestCase):
                             pace=NO_PAUSE, log=lambda *a, **k: None)
             with open(root / 'csv' / 'fits.csv') as fh:
                 header = fh.readline().strip().split(',')
-            self.assertEqual(header[-3:], ['sigma_floor', 'objective', 'n_at_bound'])
+            self.assertEqual(header[-5:], ['sigma_floor', 'objective', 'n_at_bound', 'observable', 'rate_source'])
             tables = analyse.analyse(root / 'csv', root / 'out', n_boot=200, seed=0, x0_path=x0_csv)
             header, rows = tables['floor_systematics']
             rows = [dict(zip(header, r)) for r in rows]

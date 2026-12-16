@@ -1,0 +1,207 @@
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 0.881966012578
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 0.940983006289
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0534701323320097
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.1069402646740194
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0534701323320097
+T 13 25 2.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0534701323320097
+T 13 25 3.0
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0534701323320097
+T 13 25 1.381966025156
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0534701323320097
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.1069402646640194
+T 13 25 2.7639320000000005
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.0534701323320097
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 0.9354361449100097
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 0.9944531386210097
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.049798494630762
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 2.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 3.3819660000000002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 1.7639320251560002
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 2.7639320000000005
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 2.515546293781802
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 2.515546293781802
+astro   n
+astrogs n
+----
+projectile a
+element    Mg
+mass       22
+energy     energies.txt
+rvadjust a 1.051634313486386
+T 13 25 2.515546293781802
+astro   y
+astrogs y
+----

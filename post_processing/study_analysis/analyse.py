@@ -105,6 +105,7 @@ class Study:
             self.seed[key] = r['seed']
         self.fit, self.status = {}, {}
         self.sigma_floor, self.objective, self.n_at_bound = {}, {}, {}   # absent in older fits.csv
+        self.observable, self.rate_source = {}, {}                       # absent in older fits.csv
         for r in self._read(in_dir / 'fits.csv'):
             key = (r['arm'], r['target'], r['setting'], int(r['run']))
             self.status[key] = r.get('status', 'ok')
@@ -112,6 +113,8 @@ class Study:
             self.sigma_floor[key] = _float(r.get('sigma_floor'))
             self.objective[key] = r.get('objective') or 'log'
             self.n_at_bound[key] = _float(r.get('n_at_bound'))
+            self.observable[key] = r.get('observable') or 'exclusive'
+            self.rate_source[key] = r.get('rate_source') or 'astro'
         self.f_cl = defaultdict(lambda: {t: 0.0 for t in self.t9s})
         self.has_states = set()
         for r in self._read(in_dir / 'states.csv'):
