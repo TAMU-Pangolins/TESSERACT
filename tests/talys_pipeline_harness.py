@@ -3,7 +3,9 @@
 Used by test_talys_observable.py. Running this file with --regenerate-golden
 rewrites the exclusive-path golden outputs in fixtures/talys_observable from
 the current code; those files were generated from commit 7fbe619, before the
-fit_observable and fit_rate_source options existed.
+fit_observable and fit_rate_source options existed. The golden test runs the
+7fbe619 module itself (from git) on the same machine when it can, since the
+last bit of a Powell fit differs between platforms.
 """
 import contextlib
 import io
@@ -21,6 +23,7 @@ FIXTURES = Path(__file__).resolve().parent / 'fixtures' / 'talys_observable'
 GOLDEN_NPZ = FIXTURES / 'golden_exclusive.npz'
 GOLDEN_LOG = FIXTURES / 'golden_exclusive.log'
 GOLDEN_INPUTS = FIXTURES / 'golden_exclusive_inputs.txt'
+REFERENCE_COMMIT = '7fbe619'
 
 CONFIG = """[basics]
 reaction = 22Mg(a,p)25Al
@@ -63,9 +66,11 @@ def write_data(path):
     path.write_text('\n'.join(rows) + '\n')
 
 
-def run_pipeline(root, extra='', env=None, argv_extra=()):
-    """Run main() in root; return (npz path, log path, captured stdout)."""
-    import talys_opt_with_unc as optimizer
+def run_pipeline(root, extra='', env=None, argv_extra=(), module=None):
+    """Run module.main() (default: talys_opt_with_unc) in root; return (npz, log, stdout)."""
+    if module is None:
+        import talys_opt_with_unc as module
+    optimizer = module
 
     root = Path(root)
     bin_dir = root / 'bin'
@@ -100,6 +105,27 @@ def run_pipeline(root, extra='', env=None, argv_extra=()):
                 os.environ['TALYS_STRUCPATH'] = saved_structure
     npz = out_root / 'RUN_0' / f'talys_results_{exp_file.stem}.npz'
     return npz, out_root / 'talys_optimization.out', captured.getvalue()
+
+
+def load_reference_module(commit=REFERENCE_COMMIT):
+    """talys_opt_with_unc.py as of commit, imported from git; None when git or the commit is absent."""
+    import importlib.util
+    import subprocess
+    import tempfile
+    repo = Path(__file__).resolve().parent.parent
+    try:
+        source = subprocess.run(['git', 'show', f'{commit}:talys_opt_with_unc.py'], cwd=repo,
+                                capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    directory = Path(tempfile.mkdtemp(prefix='talys_reference_', dir=os.environ.get('TMPDIR')))
+    path = directory / f'talys_opt_{commit}.py'
+    path.write_bytes(source)
+    spec = importlib.util.spec_from_file_location(f'talys_opt_{commit}', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    shutil.rmtree(directory, ignore_errors=True)
+    return module
 
 
 def normalise_log(text, root):

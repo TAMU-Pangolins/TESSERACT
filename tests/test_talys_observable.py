@@ -188,28 +188,77 @@ class ObservableSwitchTest(TemporaryDirectoryTest):
 
 
 class DefaultGoldenTest(TemporaryDirectoryTest):
+    """The default (exclusive, astrorate) path must reproduce commit 7fbe619.
+
+    With git and the commit available (CI checks out the full history), the
+    7fbe619 module is run on this machine and every output must match it byte
+    for byte. Otherwise the stored golden files (made with 7fbe619 on the
+    development machine) are compared to 1e-9, since the last bit of a Powell
+    fit differs between platforms.
+    """
+
+    def _check_new_fields(self, saved, text):
+        self.assertEqual(str(saved['fit_observable']), 'exclusive')
+        self.assertEqual(str(saved['fit_rate_source']), 'astrorate')
+        self.assertEqual(str(saved['fit_rate_primary']), 'fit_rate_astro')
+        np.testing.assert_array_equal(saved['fit_rate_astro'], saved['y_best_rate'])
+        new = [line for line in text.splitlines() if line.startswith(('Observable', 'Rate source'))]
+        self.assertEqual(new, ['Observable  : exclusive (ap.tot)',
+                               'Rate source : astrorate (rate table below = fit_rate_astro)'])
+
+    @staticmethod
+    def _old_lines(text):
+        return ''.join(line for line in text.splitlines(keepends=True)
+                       if not line.startswith(('Observable', 'Rate source')))
+
     def test_default_outputs_match_commit_7fbe619(self):
-        npz, log, _ = harness.run_pipeline(self.root)
-        with np.load(npz, allow_pickle=False) as saved, np.load(harness.GOLDEN_NPZ) as golden:
+        for name in ('new', 'old'):
+            (self.root / name).mkdir()
+        npz, log, _ = harness.run_pipeline(self.root / 'new')
+        text = harness.normalise_log(log.read_text(), self.root / 'new')
+        reference = harness.load_reference_module()
+        if reference is not None:
+            ref_npz, ref_log, _ = harness.run_pipeline(self.root / 'old', module=reference)
+            golden_text = harness.normalise_log(ref_log.read_text(), self.root / 'old')
+            golden_inputs = (self.root / 'old' / 'talys_inputs.txt').read_text()
+            exact = True
+        else:
+            ref_npz, golden_text = harness.GOLDEN_NPZ, harness.GOLDEN_LOG.read_text()
+            golden_inputs = harness.GOLDEN_INPUTS.read_text()
+            exact = False
+        with np.load(npz, allow_pickle=False) as saved, np.load(ref_npz, allow_pickle=False) as golden:
             self.assertEqual(set(saved.files) - set(golden.files), NEW_DEFAULT_KEYS)
             self.assertFalse(set(golden.files) - set(saved.files))
             for key in golden.files:
                 with self.subTest(key=key):
                     self.assertEqual(saved[key].dtype, golden[key].dtype)
                     self.assertEqual(saved[key].shape, golden[key].shape)
+                    if exact or saved[key].dtype.kind not in 'fc':
+                        self.assertEqual(saved[key].tobytes(), golden[key].tobytes())
+                    else:
+                        np.testing.assert_allclose(saved[key], golden[key], rtol=1e-9, atol=0)
+            self._check_new_fields(saved, text)
+        inputs = (self.root / 'new' / 'talys_inputs.txt').read_text()
+        if exact:
+            self.assertEqual(self._old_lines(text), golden_text)
+            self.assertEqual(inputs, golden_inputs)
+        else:
+            self.assertEqual(len(self._old_lines(text).splitlines()), len(golden_text.splitlines()))
+            self.assertEqual(inputs.count('----'), golden_inputs.count('----'))
+
+    def test_reference_module_matches_the_stored_golden_files(self):
+        """The stored golden files are 7fbe619's output (to 1e-9 on another platform)."""
+        reference = harness.load_reference_module()
+        if reference is None:
+            self.skipTest('git or commit 7fbe619 unavailable')
+        npz, _, _ = harness.run_pipeline(self.root, module=reference)
+        with np.load(npz, allow_pickle=False) as saved, np.load(harness.GOLDEN_NPZ) as golden:
+            self.assertEqual(set(saved.files), set(golden.files))
+            for key in golden.files:
+                if saved[key].dtype.kind in 'fc':
+                    np.testing.assert_allclose(saved[key], golden[key], rtol=1e-9, atol=0)
+                else:
                     self.assertEqual(saved[key].tobytes(), golden[key].tobytes())
-            self.assertEqual(str(saved['fit_observable']), 'exclusive')
-            self.assertEqual(str(saved['fit_rate_source']), 'astrorate')
-            self.assertEqual(str(saved['fit_rate_primary']), 'fit_rate_astro')
-            np.testing.assert_array_equal(saved['fit_rate_astro'], golden['y_best_rate'])
-        text = harness.normalise_log(log.read_text(), self.root)
-        new = [line for line in text.splitlines() if line.startswith(('Observable', 'Rate source'))]
-        self.assertEqual(new, ['Observable  : exclusive (ap.tot)',
-                               'Rate source : astrorate (rate table below = fit_rate_astro)'])
-        old = ''.join(line for line in text.splitlines(keepends=True)
-                      if not line.startswith(('Observable', 'Rate source')))
-        self.assertEqual(old, harness.GOLDEN_LOG.read_text())
-        self.assertEqual((self.root / 'talys_inputs.txt').read_text(), harness.GOLDEN_INPUTS.read_text())
 
 
 class RateIntegrationTest(TemporaryDirectoryTest):
