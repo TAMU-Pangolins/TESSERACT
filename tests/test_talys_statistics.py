@@ -321,9 +321,14 @@ class CheckpointTest(unittest.TestCase):
                        "script": {"exp_file": str(data), "talys_output_dir": d}}
                 result = SimpleNamespace(x=np.array([1.1]), fun=1.0)
 
+                def fit(objective, x0, **kwargs):
+                    # The optimiser found a valid point (the stand-in skips TALYS).
+                    objective.state['best'] = (1.0, np.array([1.1]))
+                    return result
+
                 with patch("sys.argv", ["talys_opt_with_unc.py"]), \
                         patch.object(topt, "load_config", return_value=cfg), \
-                        patch.object(topt, "minimize", return_value=result) as optimize, \
+                        patch.object(topt, "minimize", side_effect=fit) as optimize, \
                         patch.object(topt, "run_talys_get_xs", return_value=None) as xs, \
                         patch.object(topt, "run_talys_get_rate") as rate, \
                         patch.object(topt, "save_results") as save, \

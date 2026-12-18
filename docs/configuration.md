@@ -489,21 +489,39 @@ best point so far, and `RUN_j/evals_<data file>.jsonl` logs every successful TAL
 evaluation of that fit. An evicted fit restarts the optimiser from x0 and
 answers each point already in the log from it, without running TALYS; the
 optimisers are deterministic, so the resumed fit retraces the interrupted
-path and ends exactly where an uninterrupted fit would. A log written under
-a different configuration, data file or energy grid is not replayed, and a
-failed point is not logged (it runs TALYS again on resume). A
+path and ends exactly where an uninterrupted fit would, provided TALYS gives
+identical output for identical input on every host (same binary and libm;
+its output files carry 5–6 significant figures, which absorbs most but not
+all last-bit differences). A log written under a different configuration,
+data file, energy grid, fitter code or TALYS executable is not replayed,
+and a failed point is not logged (it runs TALYS again on resume). `maxiter`
+is not part of that check, so raising it continues a stopped fit from its
+log. A
 finished fit removes its checkpoint entry and its log; a failed fit keeps
 both. The npz records `resumed_from_checkpoint`, `checkpoint_nfev`
 (evaluations done before the resume, 0 for a fresh start) and
 `replayed_evaluations` (points answered from the log).
 
-A TALYS run killed by a signal (negative return code: the host's memory or
-process policy, an operator) says nothing about the parameters, so it is
-not scored as a failed point. It is retried after 10 s, 60 s and 300 s;
-if it is still killed, the fit stops with exit status 75 (EX_TEMPFAIL),
-keeping its checkpoint and log, and `tesseract.py` exits 75 when every
-failed fit stopped this way (a condor submit file can requeue on it with
-`on_exit_remove = ExitCode =!= 75`). `talys_opt_with_unc.py --debug-talys`
+A TALYS run killed by SIGTERM, SIGKILL, SIGHUP or SIGINT (the host's memory
+or process policy, an operator) says nothing about the parameters, so it is
+not scored as a failed point. It is retried after 10 s, 60 s and 300 s; if
+it is still killed — in the fit, the best-fit or rate run, `final_jacobian`
+or the quasi-likelihood scale — the fit stops with exit status 75
+(EX_TEMPFAIL), keeping its checkpoint and log, and `tesseract.py` exits 75
+when every failed fit stopped this way. A crash signal (SIGSEGV, SIGFPE,
+SIGABRT, ...) is TALYS failing at those parameters and is scored as a
+failed point. A condor submit file can requeue exit 75 a bounded number of
+times, recording the hosts each attempt used:
+
+```
+max_retries       = 3
+retry_until       = ExitCode =!= 75
+job_machine_attrs = Machine
+job_machine_attrs_history_length = 4
+```
+
+Never use a bare `on_exit_remove = ExitCode =!= 75`: on a host that keeps
+killing TALYS it requeues for ever. `talys_opt_with_unc.py --debug-talys`
 runs TALYS once at x0 and prints the output it finds.
 
 ## Templates

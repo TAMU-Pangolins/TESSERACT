@@ -17,6 +17,7 @@ import contextlib
 import io
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -138,7 +139,7 @@ class ResumeTest(unittest.TestCase):
         flag = root / 'kill_once'
         flag.write_text('')
         npz, _, stdout = harness.run_pipeline(root, extra=POWELL, env={'FAKE_TALYS_KILL': str(flag)})
-        self.assertIn('[TALYS] killed by signal 15 (attempt 1)', stdout)
+        self.assertRegex(stdout, r'\[TALYS\] [0-9: -]+ killed by signal 15 \(attempt 1\)')
         self.assertFalse(flag.exists())
         with np.load(npz) as fit, np.load(reference) as ref:
             np.testing.assert_array_equal(fit['params_best'], ref['params_best'])
@@ -162,6 +163,70 @@ class ResumeTest(unittest.TestCase):
         npz, _, _ = harness.run_pipeline(root, extra=POWELL + 'exp_rel_err = 0.2\n')
         with np.load(npz) as fit:
             self.assertEqual(int(fit['replayed_evaluations']), 0)
+
+    def test_a_log_from_other_code_is_not_replayed(self):
+        root = self.directory('other_code')
+        self.interrupt(root, POWELL, 10)
+        with patch.object(optimizer, '_code_identity', return_value=['another hash', None]):
+            npz, _, _ = harness.run_pipeline(root, extra=POWELL)
+        with np.load(npz) as fit:
+            self.assertEqual(int(fit['replayed_evaluations']), 0)
+
+    def test_a_larger_maxiter_continues_from_the_log(self):
+        root = self.directory('maxiter')
+        self.interrupt(root, 'maxiter = 2\n', 10)
+        npz, _, _ = harness.run_pipeline(root, extra=POWELL)
+        with np.load(npz) as fit:
+            self.assertGreaterEqual(int(fit['replayed_evaluations']), 9)
+
+    def assert_killed_then_recovers(self, extra, env, name):
+        """The fit stops with 75 keeping its checkpoint and log; the retry equals the uninterrupted fit."""
+        _, reference = self.uninterrupted(extra)
+        root = self.directory(name)
+        with self.assertRaises(SystemExit) as stopped, contextlib.redirect_stderr(io.StringIO()):
+            harness.run_pipeline(root, extra=extra, env=env)
+        self.assertEqual(stopped.exception.code, 75)
+        self.assertFalse((self.run_dir(root) / f'talys_results_{STEM}.npz').exists())
+        self.assertTrue((self.run_dir(root) / 'checkpoint.json').exists())
+        self.assertTrue((self.run_dir(root) / f'evals_{STEM}.jsonl').exists())
+        npz, _, _ = harness.run_pipeline(root, extra=extra)
+        with np.load(npz) as fit, np.load(reference) as ref:
+            for key in ('params_best', 'y_best_rate', 'y_xs', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+
+    def test_a_killed_rate_run_stops_the_fit_with_75(self):
+        self.assert_killed_then_recovers(POWELL, {'FAKE_TALYS_KILL_ASTRO': '1'}, 'rate_killed')
+
+    def test_a_kill_inside_final_jacobian_stops_the_fit_with_75(self):
+        extra = POWELL + 'final_jacobian = y\n'
+        ref_root, _ = self.uninterrupted(extra)
+        n_total = talys_runs(ref_root)     # fit, best fit, 1 + 2 Jacobian runs, rate
+        shutil.rmtree(ref_root)
+        counter = self.root / 'jac_counter'
+        # Runs n_total - 1 (the last Jacobian run) and n_total (the rate) are killed.
+        self.assert_killed_then_recovers(
+            extra, {'FAKE_TALYS_KILL_AFTER': f'{counter}:{n_total - 2}'}, 'jac_killed')
+
+    def test_a_crash_signal_is_a_failed_point_not_a_kill(self):
+        """SIGSEGV at some parameters is TALYS failing there: scored as on 2e46df7, never exit 75."""
+        env = {'FAKE_TALYS_SEGV_RV': '1.05'}
+        npz, _, stdout = harness.run_pipeline(self.directory('segv'), extra=POWELL, env=env)
+        self.assertIn('FAILED (returncode=-11)', stdout)
+        self.assertNotIn('killed by signal', stdout)
+        reference = harness.load_reference_module('2e46df7')
+        if reference is None:
+            self.skipTest('git or commit 2e46df7 not available')
+        ref_npz, _, _ = harness.run_pipeline(self.directory('segv_2e46df7'), extra=POWELL, env=env,
+                                             module=reference)
+        with np.load(npz) as fit, np.load(ref_npz) as ref:
+            for key in ('params_best', 'y_best_rate', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+
+    def test_least_squares_with_every_evaluation_failed_says_so(self):
+        with self.assertRaises(SystemExit) as stopped:
+            harness.run_pipeline(self.directory('lsq_fail'), env={'FAKE_TALYS_FAIL': '1'},
+                                 extra='method = least_squares\nmaxiter = 5\n')
+        self.assertIn('no TALYS evaluation succeeded', str(stopped.exception.code))
 
 
 class ResumeStartTest(unittest.TestCase):

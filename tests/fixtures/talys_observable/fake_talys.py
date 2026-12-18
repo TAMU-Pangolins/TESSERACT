@@ -11,20 +11,47 @@ FAKE_TALYS_NO_BINARY=1 suppresses binary.tot. FAKE_TALYS_LOG=<path>
 appends each input file to <path>. FAKE_TALYS_KILL=always makes every run
 kill itself with SIGTERM (as a host's memory or process policy would);
 FAKE_TALYS_KILL=<path> does so once, while <path> exists, and removes it.
+FAKE_TALYS_KILL_ASTRO=1 kills only the astro y (rate) runs;
+FAKE_TALYS_KILL_AFTER=<counter file>:<n> kills every run after the n-th.
+FAKE_TALYS_SEGV_RV=<x> crashes with SIGSEGV when rvadjust a > x (a crash that
+depends on the parameters). FAKE_TALYS_FAIL=1 exits 1 on every run.
 """
 import math
 import os
 import signal
 import sys
 
+lines = sys.stdin.read().splitlines()
+
+
+def die(signum=signal.SIGTERM):
+    os.kill(os.getpid(), signum)
+
+
 kill = os.environ.get('FAKE_TALYS_KILL')
 if kill == 'always' or (kill and os.path.exists(kill)):
     if kill != 'always':
         os.remove(kill)
-    sys.stdin.read()
-    os.kill(os.getpid(), signal.SIGTERM)
+    die()
+if os.environ.get('FAKE_TALYS_KILL_ASTRO') == '1' and 'astro   y' in lines:
+    die()
+after = os.environ.get('FAKE_TALYS_KILL_AFTER')
+if after:
+    counter, limit = after.rsplit(':', 1)
+    count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+    with open(counter, 'w') as fh:
+        fh.write(str(count))
+    if count > int(limit):
+        die()
+segv = os.environ.get('FAKE_TALYS_SEGV_RV')
+if segv:
+    for line in lines:
+        words = line.split()
+        if words[:2] == ['rvadjust', 'a'] and float(words[2]) > float(segv):
+            die(signal.SIGSEGV)
+if os.environ.get('FAKE_TALYS_FAIL') == '1':
+    sys.exit(1)
 
-lines = sys.stdin.read().splitlines()
 log = os.environ.get('FAKE_TALYS_LOG')
 if log:
     with open(log, 'a') as fh:

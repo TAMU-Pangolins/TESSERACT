@@ -169,7 +169,8 @@ EXIT_FIT_FAILED = 3
 # by a signal (talys_opt_with_unc.EXIT_TALYS_KILLED, EX_TEMPFAIL): a host
 # problem, not a fit result. Those fits keep their checkpoint and evaluation
 # log, so a retried job resumes them; a condor submit file can requeue on it
-# (on_exit_remove = ExitCode =!= 75).
+# a bounded number of times (max_retries = 3, retry_until = ExitCode =!= 75;
+# see docs/configuration.md), never with a bare on_exit_remove.
 EXIT_TALYS_KILLED = 75
 
 # Keys every fit npz has (save_results in talys_opt_with_unc.py); a file

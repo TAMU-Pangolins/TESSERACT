@@ -41,6 +41,7 @@ import glob
 import os
 import re
 import shutil
+import signal
 import tempfile
 import subprocess
 import sys
@@ -89,7 +90,7 @@ class TalysOutputError(RuntimeError):
 
 
 class TalysKilledError(RuntimeError):
-    """TALYS was killed by a signal (negative return code) on every attempt.
+    """TALYS was killed by an external signal (EXTERNAL_KILL_SIGNALS) on every attempt.
 
     A signal comes from outside the run (the host's memory or process
     policy, an operator, an eviction), not from the parameter values, so the
@@ -103,6 +104,16 @@ class TalysKilledError(RuntimeError):
 # A TALYS run killed by a signal is retried after each of these delays (s)
 # before TalysKilledError is raised.
 TALYS_KILL_RETRY_DELAYS = (10.0, 60.0, 300.0)
+
+# Signals sent from outside the run (an eviction, an operator, a host policy,
+# the OOM killer). A crash signal (SIGSEGV, SIGFPE, SIGABRT, SIGBUS, SIGILL)
+# is TALYS failing at these parameters: a failed point, scored like any
+# other, or a requeued job would stop at the same point for ever.
+EXTERNAL_KILL_SIGNALS = frozenset({signal.SIGTERM, signal.SIGKILL, signal.SIGHUP, signal.SIGINT})
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 # Exit status of a fit stopped by TalysKilledError (EX_TEMPFAIL: retry the
 # job). tesseract.py passes it on when every failed fit exited with it.
@@ -584,10 +595,13 @@ def write_talys_files(
 def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
     """Run TALYS in workdir, reading from inp_path. Returns True on success.
 
-    A run killed by a signal is retried after each TALYS_KILL_RETRY_DELAYS
-    delay; if every attempt is killed, TalysKilledError is raised (see there).
+    A run killed by an external signal (EXTERNAL_KILL_SIGNALS) is retried
+    after each TALYS_KILL_RETRY_DELAYS delay; if every attempt is killed,
+    TalysKilledError is raised (see there). Any other failure, a crash
+    signal included, returns False: a failed point.
     """
     try:
+        inputs = set(os.listdir(workdir))     # what a retry starts from
         for attempt, delay in enumerate((*TALYS_KILL_RETRY_DELAYS, None), start=1):
             with open(inp_path, "rb") as fin:
                 p = subprocess.run(
@@ -597,16 +611,16 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
                     capture_output=True,
                     text=True,
                 )
-            if p.returncode >= 0:
+            if p.returncode >= 0 or -p.returncode not in EXTERNAL_KILL_SIGNALS:
                 break
             tail = p.stdout.strip().splitlines()[-1:] if p.stdout else []
-            print(f"[TALYS] killed by signal {-p.returncode} (attempt {attempt}); "
+            print(f"[TALYS] {_now()} killed by signal {-p.returncode} (attempt {attempt}); "
                   f"last output line: {tail[0].strip() if tail else '(none)'}", flush=True)
             if delay is None:
                 raise TalysKilledError(
                     f"TALYS was killed by signal {-p.returncode} on all {attempt} attempts in {workdir}")
             for name in os.listdir(workdir):     # start the retry from the input files only
-                if name not in ("talys.inp", "energies.txt"):
+                if name not in inputs:
                     path = os.path.join(workdir, name)
                     if os.path.isdir(path):
                         shutil.rmtree(path, ignore_errors=True)
@@ -617,7 +631,7 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
                             pass
             time.sleep(delay)
         if p.returncode != 0:
-            print(f"[TALYS] FAILED (returncode={p.returncode})", flush=True)
+            print(f"[TALYS] {_now()} FAILED (returncode={p.returncode})", flush=True)
             if p.stdout.strip():
                 print(f"[TALYS] stdout:\n{p.stdout.strip()}", flush=True)
             if p.stderr.strip():
@@ -1330,11 +1344,56 @@ def evaluation_log_path(checkpoint_path: str, key: str) -> str:
     return os.path.join(os.path.dirname(checkpoint_path) or ".", f"evals_{key}.jsonl")
 
 
+# [talys] keys that only decide when a fit stops or how fast it runs: a log
+# written under a smaller maxiter is the start of the same path, so raising
+# maxiter continues a stopped fit from its log.
+_FINGERPRINT_IGNORED_KEYS = frozenset({'debug_every', 'maxiter', 'lsq_workers'})
+
+
+def _file_sha256(path: str) -> Optional[str]:
+    import hashlib
+    digest = hashlib.sha256()
+    try:
+        with open(path, 'rb') as fh:
+            for block in iter(lambda: fh.read(1 << 20), b''):
+                digest.update(block)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _code_identity() -> list:
+    """This module's hash and the deployed COMMIT file, if any: a log written
+    by other code is not replayed."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    commit = None
+    try:
+        with open(os.path.join(here, 'COMMIT')) as fh:
+            commit = fh.read().strip()
+    except OSError:
+        pass
+    return [_file_sha256(os.path.abspath(__file__)), commit]
+
+
+def _talys_identity() -> Optional[list]:
+    """Size and hash of the TALYS executable on PATH (not its path, which
+    may differ between hosts or job directories)."""
+    exe = shutil.which('talys')
+    if not exe:
+        return None
+    exe = os.path.realpath(exe)
+    try:
+        return [os.path.getsize(exe), _file_sha256(exe)]
+    except OSError:
+        return None
+
+
 def objective_fingerprint(cfg: dict, y_exp, y_err, mask, scale) -> str:
     """Hash of everything that sets the objective's value at a given point.
 
-    A log written under a different configuration, data file or energy grid
-    has a different fingerprint and is not replayed."""
+    A log written under a different configuration, data file, energy grid,
+    fitter code or TALYS executable has a different fingerprint and is not
+    replayed. TALYS_STRUCPATH is left out: it names a per-job directory."""
     import hashlib
     import json as _json
 
@@ -1342,12 +1401,15 @@ def objective_fingerprint(cfg: dict, y_exp, y_err, mask, scale) -> str:
         return np.asarray(value).tolist() if value is not None else None
 
     content = {
+        'log_version': 1, 'code': _code_identity(), 'talys': _talys_identity(),
         'opt_params': [[getattr(op, f, None) for f in ('name', 'prefix', 'x0', 'lo', 'hi',
                                                          'prior_rel', 'prior_abs')]
                        for op in cfg['opt_params']],
-        'script': {k: v for k, v in sorted(cfg.get('script', {}).items()) if k != 'debug_every'},
+        'script': {k: v for k, v in sorted(cfg.get('script', {}).items())
+                   if k not in _FINGERPRINT_IGNORED_KEYS},
         'talys_fixed': dict(sorted(cfg.get('talys_fixed', {}).items())),
         'identity': [cfg.get(k) for k in ('proj', 'tar', 'A_tar', 'ejec')],
+        'x_exp': plain(cfg.get('_x_exp')), 'bin_nodes': plain(cfg.get('_bin_nodes')),
         'talys_E_cm': plain(cfg.get('_talys_E_cm')),
         'bin_weights': plain(cfg.get('_bin_weights')),
         'exp_to_lab': cfg.get('_exp_to_lab'),
@@ -1635,7 +1697,7 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                 f"{op.name}={params[i]:.5g}" for i, op in enumerate(opt_params)
             )
             print(
-                f"[eval {count:4d}]  {pstr}  "
+                f"[eval {count:4d}] {_now()}  {pstr}  "
                 f"chi2={chi2:.4e} (red {chi2_red:.4e})  prior={prior:.4e}  total={total:.4e}  "
                 f"| best={best_val:.4e}",
                 flush=True,
@@ -2356,6 +2418,19 @@ def _stop_killed(exc: Exception, key: str):
 
 
 def main():
+    """Run the fitter; a TALYS run killed on every attempt anywhere (the fit,
+    the best-fit and rate runs, final_jacobian, the quasi-likelihood scale,
+    --fix-missing-rates) exits EXIT_TALYS_KILLED, keeping the checkpoint and
+    the evaluation log."""
+    try:
+        _main()
+    except TalysKilledError as exc:
+        print(f"ERROR: {exc}. Stopping with exit {EXIT_TALYS_KILLED}; the checkpoint and "
+              "evaluation log are kept.", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_TALYS_KILLED)
+
+
+def _main():
     ap = argparse.ArgumentParser(
         description="TALYS parameter optimiser driven by tesseract.in"
     )
@@ -2581,8 +2656,9 @@ def main():
     print("\n=== Optimisation complete ===")
     print(res)
     params_best = np.asarray(res.x, dtype=float)
-    if not np.isfinite(res.fun) or res.fun >= BIG:
-        # Every evaluation failed: res.x is just the start point. The
+    if obj.state['best'][1] is None or not np.isfinite(res.fun) or res.fun >= BIG:
+        # Every evaluation failed: res.x is just the start point (least_squares
+        # reports its fill residuals, not 1e99, hence the state check). The
         # checkpoint and evaluation log are kept for the record.
         raise SystemExit(f"ERROR: no TALYS evaluation succeeded in {obj.state['count']} tries "
                          "(objective 1e99); no results saved.")
@@ -2632,6 +2708,8 @@ def main():
                 print(f"\nNOTE: {rmc_path} not found — it will not be plotted.")
             plot_reaction_rate(cfg, x_rate, y_rate, ratesmc_xy=ratesmc_xy,
                                out_dir=run_dir, label=RATE_LABELS[RATE_SOURCE])
+    except TalysKilledError as exc:
+        _stop_killed(exc, checkpoint_key)
     except Exception as exc:
         print(f"\nWARNING: Could not compute/plot reaction rate: {exc!r}")
     fit_info.update(fit_observable=OBSERVABLE, fit_rate_source=RATE_SOURCE,
