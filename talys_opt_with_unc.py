@@ -43,6 +43,7 @@ import re
 import shutil
 import tempfile
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -85,6 +86,27 @@ class TalysOutputError(RuntimeError):
     """A TALYS output the configuration requires is absent or lacks the needed
     column. Raised instead of scoring the point as a failed run: the fit must
     stop, because no parameter value can produce the output."""
+
+
+class TalysKilledError(RuntimeError):
+    """TALYS was killed by a signal (negative return code) on every attempt.
+
+    A signal comes from outside the run (the host's memory or process
+    policy, an operator, an eviction), not from the parameter values, so the
+    point is not scored as a failed run: scoring it BIG would steer the
+    optimiser away from a valid region, and when every run is killed Powell
+    'converges' at loss 1e99 and the best-fit run fails. The fit stops
+    instead, keeps its checkpoint and evaluation log, and exits with
+    EXIT_TALYS_KILLED so the job can be retried."""
+
+
+# A TALYS run killed by a signal is retried after each of these delays (s)
+# before TalysKilledError is raised.
+TALYS_KILL_RETRY_DELAYS = (10.0, 60.0, 300.0)
+
+# Exit status of a fit stopped by TalysKilledError (EX_TEMPFAIL: retry the
+# job). tesseract.py passes it on when every failed fit exited with it.
+EXIT_TALYS_KILLED = 75
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -560,16 +582,40 @@ def write_talys_files(
 
 
 def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
-    """Run TALYS in workdir, reading from inp_path. Returns True on success."""
+    """Run TALYS in workdir, reading from inp_path. Returns True on success.
+
+    A run killed by a signal is retried after each TALYS_KILL_RETRY_DELAYS
+    delay; if every attempt is killed, TalysKilledError is raised (see there).
+    """
     try:
-        with open(inp_path, "rb") as fin:
-            p = subprocess.run(
-                ["talys"],
-                cwd=workdir,
-                stdin=fin,
-                capture_output=True,
-                text=True,
-            )
+        for attempt, delay in enumerate((*TALYS_KILL_RETRY_DELAYS, None), start=1):
+            with open(inp_path, "rb") as fin:
+                p = subprocess.run(
+                    ["talys"],
+                    cwd=workdir,
+                    stdin=fin,
+                    capture_output=True,
+                    text=True,
+                )
+            if p.returncode >= 0:
+                break
+            tail = p.stdout.strip().splitlines()[-1:] if p.stdout else []
+            print(f"[TALYS] killed by signal {-p.returncode} (attempt {attempt}); "
+                  f"last output line: {tail[0].strip() if tail else '(none)'}", flush=True)
+            if delay is None:
+                raise TalysKilledError(
+                    f"TALYS was killed by signal {-p.returncode} on all {attempt} attempts in {workdir}")
+            for name in os.listdir(workdir):     # start the retry from the input files only
+                if name not in ("talys.inp", "energies.txt"):
+                    path = os.path.join(workdir, name)
+                    if os.path.isdir(path):
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+            time.sleep(delay)
         if p.returncode != 0:
             print(f"[TALYS] FAILED (returncode={p.returncode})", flush=True)
             if p.stdout.strip():
@@ -584,6 +630,8 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
             files = os.listdir(workdir)
             print(f"[TALYS] files in workdir: {sorted(files)}", flush=True)
         return True
+    except TalysKilledError:
+        raise
     except FileNotFoundError:
         print("[TALYS] ERROR: 'talys' executable not found on PATH.", flush=True)
         return False
@@ -1267,12 +1315,91 @@ def checkpoint_clear(path: str, key: str) -> None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Evaluation log: every TALYS evaluation of a fit, so a resumed fit replays
+# ─────────────────────────────────────────────────────────────────────────────
+# Restarting Powell from the checkpoint's best point resets its direction
+# set, so a resumed fit followed a different path from an uninterrupted one
+# (up to 3 % in rate in the round-2 control gate). Instead, each evaluation
+# that succeeds is appended to evals_<fit key>.jsonl in the run directory, and a resumed
+# fit restarts the optimiser from x0 and answers every point already in the
+# log from it (no TALYS run). The optimisers are deterministic, so the
+# replay retraces the interrupted path exactly and then continues with
+# TALYS: the resumed fit is the uninterrupted fit. Values round-trip
+# exactly through JSON (Python writes floats with repr).
+def evaluation_log_path(checkpoint_path: str, key: str) -> str:
+    return os.path.join(os.path.dirname(checkpoint_path) or ".", f"evals_{key}.jsonl")
+
+
+def objective_fingerprint(cfg: dict, y_exp, y_err, mask, scale) -> str:
+    """Hash of everything that sets the objective's value at a given point.
+
+    A log written under a different configuration, data file or energy grid
+    has a different fingerprint and is not replayed."""
+    import hashlib
+    import json as _json
+
+    def plain(value):
+        return np.asarray(value).tolist() if value is not None else None
+
+    content = {
+        'opt_params': [[getattr(op, f, None) for f in ('name', 'prefix', 'x0', 'lo', 'hi',
+                                                         'prior_rel', 'prior_abs')]
+                       for op in cfg['opt_params']],
+        'script': {k: v for k, v in sorted(cfg.get('script', {}).items()) if k != 'debug_every'},
+        'talys_fixed': dict(sorted(cfg.get('talys_fixed', {}).items())),
+        'identity': [cfg.get(k) for k in ('proj', 'tar', 'A_tar', 'ejec')],
+        'talys_E_cm': plain(cfg.get('_talys_E_cm')),
+        'bin_weights': plain(cfg.get('_bin_weights')),
+        'exp_to_lab': cfg.get('_exp_to_lab'),
+        'y_exp': plain(y_exp), 'y_err': plain(y_err),
+        'mask': plain(np.asarray(mask, dtype=bool)), 'scale': plain(scale),
+    }
+    text = _json.dumps(content, sort_keys=True, default=repr)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def evaluation_log_load(path: str, fingerprint: str) -> Optional[dict]:
+    """{params tuple: record} from a log written with this fingerprint, else None.
+
+    A last line cut short by an eviction is ignored."""
+    import json as _json
+    if not os.path.isfile(path):
+        return None
+    records = {}
+    with open(path) as fh:
+        header = fh.readline()
+        try:
+            if _json.loads(header).get('fingerprint') != fingerprint:
+                return None
+        except (ValueError, AttributeError):
+            return None
+        for line in fh:
+            try:
+                record = _json.loads(line)
+                key = tuple(float(v) for v in record['x'])
+                float(record['f'])
+                dict(record['parts'])
+            except (ValueError, KeyError, TypeError):
+                continue
+            records[key] = record
+    return records
+
+
+def evaluation_log_clear(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Objective (closure — no global mutable state)
 # ─────────────────────────────────────────────────────────────────────────────
 def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                    y_err: np.ndarray, mask: np.ndarray,
                    checkpoint_path: str = None, checkpoint_key: str = None,
-                   scale: Optional[np.ndarray] = None):
+                   scale: Optional[np.ndarray] = None,
+                   eval_log_path: Optional[str] = None, record_residuals: bool = False):
     """
     Build the objective for the optimiser.
 
@@ -1313,6 +1440,15 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     If checkpoint_path is given, this fit's entry (checkpoint_key) in that
     run directory's checkpoint file is updated every time a new best is
     found, so the run can resume after eviction.
+
+    If eval_log_path is given, every successful TALYS evaluation is appended to that
+    evaluation log, and the points already in it (from an interrupted run
+    with the same objective_fingerprint) are answered from the log without
+    running TALYS, so a resumed optimiser retraces the interrupted path
+    exactly. record_residuals stores the residual vector as well (needed by
+    least_squares; Powell and Nelder-Mead need only the loss).
+    objective.replay holds {'loaded': records read, 'used': points answered
+    from the log, 'path': the log}.
     """
     import json as _json
     import threading
@@ -1371,6 +1507,31 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     state = {'count': 0, 'best': (np.inf, None), 'best_parts': None, 'worst': 0.0}
     lock  = threading.Lock()
 
+    # Evaluation log (see evaluation_log_path): replay what is there, append
+    # every new TALYS evaluation.
+    replay = {'loaded': 0, 'used': 0, 'path': eval_log_path}
+    cache = {}
+    if eval_log_path:
+        fingerprint = objective_fingerprint(cfg, y_exp, y_err, mask, scale)
+        cache = evaluation_log_load(eval_log_path, fingerprint)
+        if cache is None:                      # absent or another configuration: start a new log
+            cache = {}
+            with open(eval_log_path, "w") as fh:
+                fh.write(_json.dumps({'fingerprint': fingerprint,
+                                      'param_names': [op.name for op in opt_params]}) + "\n")
+        replay['loaded'] = len(cache)
+
+    def _log_evaluation(params, total, parts, residual_vector):
+        if not eval_log_path:
+            return
+        record = {'x': params.tolist(), 'f': total, 'parts': parts}
+        if record_residuals:
+            record['r'] = residual_vector.tolist()
+        line = _json.dumps(record) + "\n"
+        with lock:
+            with open(eval_log_path, "a") as fh:
+                fh.write(line)
+
     def _data_residuals(y_t):
         if OBJECTIVE == 'quasi_likelihood':
             return (y_exp[mask] - y_t[mask]) / sigma_lin
@@ -1418,11 +1579,12 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                  'prior': prior, 'dof': dof}
         return np.concatenate([r_data, r_prior]), total, parts
 
-    def _evaluate(params: np.ndarray):
+    def _evaluate(params: np.ndarray, need_residuals: bool = True):
         """
         One TALYS evaluation.  Returns (residual_vector, total_loss);
         residual_vector is None when params are out of bounds or TALYS failed
-        (total_loss is then BIG).
+        (total_loss is then BIG). need_residuals=False (the scalar loss only)
+        lets a logged point without its residual vector be replayed.
         """
         params = np.asarray(params, dtype=float)
         with lock:
@@ -1434,15 +1596,23 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
             if not (op.lo <= params[i] <= op.hi):
                 return None, BIG
 
-        # ── TALYS evaluation ─────────────────────────────────────────────────
-        out = run_talys_get_xs(params, cfg)
-        if out is None:
-            return None, BIG
-        y_t = talys_to_bins(out[1], cfg, len(y_exp))
-        if y_t is None:
-            return None, BIG
-
-        residual_vector, total, parts = _residual_statistics(params, y_t)
+        # ── Replay from the evaluation log, else run TALYS ──────────────────
+        # Only successful runs are logged: a failed point runs TALYS again on
+        # resume, so a failure caused by the host (a missing file, a full
+        # disk) is not replayed for ever.
+        record = cache.get(tuple(params.tolist()))
+        if record is not None and (not need_residuals or 'r' in record):
+            with lock:
+                replay['used'] += 1
+            total, parts = float(record['f']), dict(record['parts'])
+            residual_vector = np.asarray(record['r'], dtype=float) if 'r' in record else None
+        else:
+            out = run_talys_get_xs(params, cfg)
+            y_t = talys_to_bins(out[1], cfg, len(y_exp)) if out is not None else None
+            if y_t is None:
+                return None, BIG
+            residual_vector, total, parts = _residual_statistics(params, y_t)
+            _log_evaluation(params, total, parts, residual_vector)
         chi2, chi2_red, prior = parts['chi2'], parts['chi2_red'], parts['prior']
 
         with lock:
@@ -1475,7 +1645,7 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
 
     def objective(params: np.ndarray) -> float:
         """Scalar loss chi2 + prior (Powell / Nelder-Mead)."""
-        return _evaluate(params)[1]
+        return _evaluate(params, need_residuals=False)[1]
 
     def residuals(params: np.ndarray) -> np.ndarray:
         """Residual vector r with sum(r**2) = chi2 + prior (least_squares)."""
@@ -1519,6 +1689,7 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     objective.residuals = residuals
     objective.evaluate  = _evaluate
     objective.state     = state
+    objective.replay    = replay
     objective.scale     = scale
     objective.fit_objective = OBJECTIVE
     return objective
@@ -2150,6 +2321,40 @@ def fix_missing_rates_batch(out_root: str, cfg: dict, only_npz: str = None) -> N
 # ─────────────────────────────────────────────────────────────────────────────
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
+def resume_start(x0: np.ndarray, opt_params, ckpt: Optional[dict], n_logged: int):
+    """
+    The optimiser's start point for this fit, and a note for the log (or None).
+
+    With an evaluation log the fit restarts from x0 and replays it. A
+    checkpoint without a log (written by code before the log existed) falls
+    back to starting from the checkpoint's best point, but only when that
+    point lies inside the current bounds (the \\opt lines narrowed by any
+    box or fit_constraints preset); otherwise the fit starts from x0.
+    """
+    x0 = np.asarray(x0, dtype=float)
+    if n_logged:
+        return x0, f"resuming: replaying {n_logged} logged evaluations from x0"
+    if not ckpt:
+        return x0, None
+    params = np.asarray(ckpt['params'], dtype=float)
+    lo = np.array([op.lo for op in opt_params], dtype=float)
+    hi = np.array([op.hi for op in opt_params], dtype=float)
+    if params.shape != x0.shape or not np.all(np.isfinite(params)) or \
+            np.any(params < lo) or np.any(params > hi):
+        return x0, (f"checkpoint parameters {params.tolist()} lie outside the bounds; "
+                    "starting from x0")
+    return params, (f"resuming from the checkpoint's best point (loss={ckpt['loss']:.6g}, "
+                    f"nfev={ckpt['nfev']}, saved {ckpt['timestamp']}); no evaluation log, so "
+                    "the path differs from an uninterrupted fit")
+
+
+def _stop_killed(exc: Exception, key: str):
+    """Exit EXIT_TALYS_KILLED, keeping this fit's checkpoint and evaluation log."""
+    print(f"ERROR: {exc}. The fit stops; its checkpoint and evaluation log are kept, "
+          f"so a retry resumes {key} where it stopped.", file=sys.stderr, flush=True)
+    raise SystemExit(EXIT_TALYS_KILLED)
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="TALYS parameter optimiser driven by tesseract.in"
@@ -2302,26 +2507,21 @@ def main():
                 print(f"\n[debug] No channel cross-section output was created; expected {names}.")
         raise SystemExit(0)
 
-    # ── Checkpoint: resume x0 from this fit's entry if it was evicted ────────
+    # ── Checkpoint: resume this fit if it was evicted ─────────────────────────
     # One checkpoint.json per run directory, one entry per fit (keyed by the
-    # data file), so fits for different bin widths never resume from each other.
+    # data file), so fits for different bin widths never resume from each
+    # other. Next to it, evals_<key>.jsonl logs every successful TALYS run; a
+    # resumed fit restarts from x0 and replays the log (see
+    # evaluation_log_path), so it ends where the uninterrupted fit would.
     checkpoint_path = os.path.join(run_dir, "checkpoint.json")
     checkpoint_key  = stem_cfg
+    eval_log        = evaluation_log_path(checkpoint_path, checkpoint_key)
     X0 = np.array([op.x0 for op in opt_params], dtype=float)
     try:
         ckpt = checkpoint_load(checkpoint_path, checkpoint_key, [op.name for op in opt_params])
     except Exception as exc:
         ckpt = None
         print(f"[checkpoint] WARNING: could not load checkpoint ({exc}), starting from x0.", flush=True)
-    resume_info = {'resumed_from_checkpoint': bool(ckpt),
-                   'checkpoint_nfev': int(ckpt['nfev']) if ckpt else 0}
-    if ckpt:
-        X0 = np.array(ckpt['params'], dtype=float)
-        print(
-            f"[checkpoint] Resuming {checkpoint_key} from {checkpoint_path}\n"
-            f"  loss={ckpt['loss']:.6g}  nfev={ckpt['nfev']}  saved={ckpt['timestamp']}",
-            flush=True,
-        )
 
     # ── Optimisation setup ────────────────────────────────────────────────────
     method  = script.get('method',  'Powell')
@@ -2339,7 +2539,15 @@ def main():
         })
 
     obj = make_objective(cfg, x_exp, y_exp, y_err, mask,
-                         checkpoint_path=checkpoint_path, checkpoint_key=checkpoint_key)
+                         checkpoint_path=checkpoint_path, checkpoint_key=checkpoint_key,
+                         eval_log_path=eval_log, record_residuals=method.lower() in _LSQ_METHODS)
+    X0, resume_note = resume_start(X0, opt_params, ckpt, obj.replay['loaded'])
+    if resume_note:
+        # The first line's format is what the study scripts search for.
+        print(f"[checkpoint] Resuming {checkpoint_key} from {checkpoint_path}\n  {resume_note}",
+              flush=True)
+    resume_info = {'resumed_from_checkpoint': bool(ckpt) or obj.replay['loaded'] > 0,
+                   'checkpoint_nfev': int(ckpt['nfev']) if ckpt else 0}
 
     widths = prior_widths(opt_params, float(script.get('prior_rel_std', '0.15')),
                           float(script.get('prior_abs_floor', '0.01')))
@@ -2358,22 +2566,38 @@ def main():
         )
         print(f"loss={best_loss:.4e}  {vals}", flush=True)
 
-    if method.lower() in _LSQ_METHODS:
-        res = run_least_squares(obj, X0, cfg)
-    else:
-        res = minimize(obj, X0, method=method, options=options, callback=callback)
+    try:
+        if method.lower() in _LSQ_METHODS:
+            res = run_least_squares(obj, X0, cfg)
+        else:
+            res = minimize(obj, X0, method=method, options=options, callback=callback)
+    except TalysKilledError as exc:
+        _stop_killed(exc, checkpoint_key)
+    resume_info['replayed_evaluations'] = int(obj.replay['used'])
+    if obj.replay['used']:
+        print(f"[checkpoint] {checkpoint_key}: {obj.replay['used']} of {obj.state['count']} "
+              f"evaluations replayed from {eval_log}", flush=True)
 
     print("\n=== Optimisation complete ===")
     print(res)
-    params_best = res.x
+    params_best = np.asarray(res.x, dtype=float)
+    if not np.isfinite(res.fun) or res.fun >= BIG:
+        # Every evaluation failed: res.x is just the start point. The
+        # checkpoint and evaluation log are kept for the record.
+        raise SystemExit(f"ERROR: no TALYS evaluation succeeded in {obj.state['count']} tries "
+                         "(objective 1e99); no results saved.")
     print("\nBest-fit parameters:")
     for i, op in enumerate(opt_params):
         print(f"  {op.name} = {params_best[i]:.6g}")
     # ── Best-fit XS curve ─────────────────────────────────────────────────────
-    out_xs = run_talys_get_xs(params_best, cfg)
+    try:
+        out_xs = run_talys_get_xs(params_best, cfg)
+    except TalysKilledError as exc:
+        _stop_killed(exc, checkpoint_key)
     if out_xs is None:
         # No npz can be written; exit non-zero so the failure is not silent.
-        checkpoint_clear(checkpoint_path, checkpoint_key)
+        # The point was evaluated during the fit, so a rerun can replay the
+        # log up to here: keep the checkpoint and the evaluation log.
         raise SystemExit("ERROR: TALYS failed at best-fit parameters; no results saved.")
     x_t, y_t = out_xs
     # At a finite evaluation limit, a trial probe can differ from the returned
@@ -2422,7 +2646,9 @@ def main():
                  out_dir=run_dir, y_bin=y_bin, fit_info=fit_info)
 
     # This fit is done: drop its checkpoint entry (the file goes when empty)
+    # and its evaluation log
     checkpoint_clear(checkpoint_path, checkpoint_key)
+    evaluation_log_clear(eval_log)
 
 
 if __name__ == "__main__":

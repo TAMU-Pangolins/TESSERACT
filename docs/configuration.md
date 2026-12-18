@@ -484,11 +484,27 @@ default `popeps` the (a,p) cross section drops several-fold below
 1e-3 mb, a step in the fitted curve. (The rate run uses `astro y`, whose
 defaults are already low.) These values are guidance from the development investigation, not a universal precision guarantee. Repeat cutoff-convergence checks for the reaction and energy range being fitted; the broader investigation remains tracked in [issue #6](https://github.com/TAMU-Pangolins/TESSERACT/issues/6).
 
-`RUN_j/checkpoint.json` holds one entry per fit (keyed by the data file), so
-an evicted fit resumes from its own best point only; a finished fit removes
-its entry. The npz records `resumed_from_checkpoint` and `checkpoint_nfev`
-(evaluations done before the resume, 0 for a fresh start). `talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and
-prints the output it finds.
+`RUN_j/checkpoint.json` holds one entry per fit (keyed by the data file), the
+best point so far, and `RUN_j/evals_<data file>.jsonl` logs every successful TALYS
+evaluation of that fit. An evicted fit restarts the optimiser from x0 and
+answers each point already in the log from it, without running TALYS; the
+optimisers are deterministic, so the resumed fit retraces the interrupted
+path and ends exactly where an uninterrupted fit would. A log written under
+a different configuration, data file or energy grid is not replayed, and a
+failed point is not logged (it runs TALYS again on resume). A
+finished fit removes its checkpoint entry and its log; a failed fit keeps
+both. The npz records `resumed_from_checkpoint`, `checkpoint_nfev`
+(evaluations done before the resume, 0 for a fresh start) and
+`replayed_evaluations` (points answered from the log).
+
+A TALYS run killed by a signal (negative return code: the host's memory or
+process policy, an operator) says nothing about the parameters, so it is
+not scored as a failed point. It is retried after 10 s, 60 s and 300 s;
+if it is still killed, the fit stops with exit status 75 (EX_TEMPFAIL),
+keeping its checkpoint and log, and `tesseract.py` exits 75 when every
+failed fit stopped this way (a condor submit file can requeue on it with
+`on_exit_remove = ExitCode =!= 75`). `talys_opt_with_unc.py --debug-talys`
+runs TALYS once at x0 and prints the output it finds.
 
 ## Templates
 

@@ -28,7 +28,8 @@ import talys_opt_with_unc as optimizer  # noqa: E402
 import talys_pipeline_harness as harness  # noqa: E402
 
 FIXTURES = harness.FIXTURES
-NEW_DEFAULT_KEYS = {'fit_observable', 'fit_rate_source', 'fit_rate_primary', 'x_rate_astro', 'fit_rate_astro'}
+NEW_DEFAULT_KEYS = {'fit_observable', 'fit_rate_source', 'fit_rate_primary', 'x_rate_astro', 'fit_rate_astro',
+                    'replayed_evaluations'}
 
 
 def configuration(ejectile='p', **script):

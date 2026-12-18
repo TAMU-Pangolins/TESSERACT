@@ -8,11 +8,21 @@ exclusive (a,p) cross section is the binary one times an exit fraction that
 falls with energy and depends on T 13 25, which mimics the (a,2p) loss.
 
 FAKE_TALYS_NO_BINARY=1 suppresses binary.tot. FAKE_TALYS_LOG=<path>
-appends each input file to <path>.
+appends each input file to <path>. FAKE_TALYS_KILL=always makes every run
+kill itself with SIGTERM (as a host's memory or process policy would);
+FAKE_TALYS_KILL=<path> does so once, while <path> exists, and removes it.
 """
 import math
 import os
+import signal
 import sys
+
+kill = os.environ.get('FAKE_TALYS_KILL')
+if kill == 'always' or (kill and os.path.exists(kill)):
+    if kill != 'always':
+        os.remove(kill)
+    sys.stdin.read()
+    os.kill(os.getpid(), signal.SIGTERM)
 
 lines = sys.stdin.read().splitlines()
 log = os.environ.get('FAKE_TALYS_LOG')

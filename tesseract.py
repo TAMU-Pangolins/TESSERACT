@@ -20,7 +20,9 @@ Rules:
       (temporary file + rename); [integration] tables and [talys] npz files
       must also read back complete, otherwise they are redone. A failed fit
       makes the pipeline exit with status 3 (EXIT_FIT_FAILED) after the
-      remaining fits have run; any other error exits with status 1.
+      remaining fits have run, or 75 (EXIT_TALYS_KILLED, retry the job) when
+      every failed fit stopped because TALYS was killed by a signal; any
+      other error exits with status 1.
   • [ratesmc] is the one exception: nothing downstream ([integration]/
       [talys]) reads RatesMC's own output, so if the RatesMC executable
       can't be resolved this step is skipped with a warning instead of
@@ -163,6 +165,12 @@ def _integrated_output_paths(reaction: str, dE_list: list, tag: str, runs: int,
 # Exit status when every step ran but one or more [talys] fits failed (the
 # fitter exited non-zero or left no complete npz); other errors exit 1.
 EXIT_FIT_FAILED = 3
+# Exit status when every failed fit stopped because TALYS kept being killed
+# by a signal (talys_opt_with_unc.EXIT_TALYS_KILLED, EX_TEMPFAIL): a host
+# problem, not a fit result. Those fits keep their checkpoint and evaluation
+# log, so a retried job resumes them; a condor submit file can requeue on it
+# (on_exit_remove = ExitCode =!= 75).
+EXIT_TALYS_KILLED = 75
 
 # Keys every fit npz has (save_results in talys_opt_with_unc.py); a file
 # without them is not a completed fit. y_xs_binned (added 2026-10-29) is not
@@ -855,8 +863,9 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
     If run_idx is given, only process files whose name contains _run{run_idx}.
 
     exp_files : list of Path — the integrated XS files to fit
-    Returns the names of the files whose fit failed (non-zero exit, or no
-    complete npz afterwards); the other fits still run.
+    Returns (failed, killed): the names of the files whose fit failed
+    (non-zero exit, or no complete npz afterwards), and those of them whose
+    fitter exited EXIT_TALYS_KILLED; the other fits still run.
     """
     if run_idx is not None:
         exp_files = [f for f in exp_files if re.search(rf'_run{run_idx}(\D|$)', f.stem)]
@@ -873,6 +882,7 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
 
     n_skipped = 0
     failed = []
+    killed = []
     for exp_file in exp_files:
         npz = _talys_npz_path(exp_file, out_root=talys_out_dir)
         if npz_is_complete(npz, TALYS_NPZ_KEYS):
@@ -894,8 +904,12 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
         # Continue with the other files, but report the failure in the exit status.
         if result.returncode != 0:
             failed.append(exp_file.name)
+            if result.returncode == EXIT_TALYS_KILLED:
+                killed.append(exp_file.name)
             print(f"[talys] ERROR: optimisation failed for {exp_file.name} "
-                  f"(exit code {result.returncode}).", flush=True)
+                  f"(exit code {result.returncode}"
+                  f"{': TALYS killed by a signal, retry the job' if result.returncode == EXIT_TALYS_KILLED else ''}).",
+                  flush=True)
         elif not npz_is_complete(npz, TALYS_NPZ_KEYS):
             failed.append(exp_file.name)
             print(f"[talys] ERROR: {exp_file.name}: fitter exited 0 but {npz} is missing "
@@ -903,7 +917,7 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
 
     if n_skipped:
         print(f"[talys] {n_skipped}/{len(exp_files)} file(s) already had results — skipped.")
-    return failed
+    return failed, killed
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1076,10 +1090,10 @@ def main():
                 exp_files = [Path(exp_tmpl)]
 
         _banner("talys", "start")
-        talys_failed = step3_talys_opt(talys, exp_files, args.input, run_idx=run_idx)
+        talys_failed, talys_killed = step3_talys_opt(talys, exp_files, args.input, run_idx=run_idx)
         _banner("talys", "end")
     else:
-        talys_failed = []
+        talys_failed, talys_killed = [], []
 
     if ratesmc_thread is not None:
         if ratesmc_thread.is_alive():
@@ -1091,6 +1105,10 @@ def main():
     if talys_failed:
         print(f"[talys] {len(talys_failed)} fit(s) failed: {', '.join(talys_failed)}. "
               "Pipeline incomplete.", file=sys.stderr, flush=True)
+        if len(talys_killed) == len(talys_failed):
+            print("[talys] every failure was TALYS killed by a signal: exit "
+                  f"{EXIT_TALYS_KILLED}, retry the job.", file=sys.stderr, flush=True)
+            sys.exit(EXIT_TALYS_KILLED)
         sys.exit(EXIT_FIT_FAILED)
     print("Pipeline complete.")
 

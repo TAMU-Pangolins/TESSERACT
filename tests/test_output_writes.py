@@ -222,6 +222,8 @@ run_dir.mkdir(parents=True, exist_ok=True)
 npz = run_dir / f'talys_results_{Path(a.exp_file).stem}.npz'
 if mode == 'fail':
     sys.exit(1)
+if mode == 'killed':
+    sys.exit(75)
 if mode == 'empty':
     npz.write_bytes(b'')
 if mode == 'ok':
@@ -249,7 +251,12 @@ class PipelineFailureTest(unittest.TestCase):
     def fit(self, mode):
         with patch.dict('os.environ', {'FAKE_FIT_MODE': mode}):
             return tesseract.step3_talys_opt({'talys_output_dir': str(self.out)}, [self.exp],
-                                             'tesseract.in', run_idx=0)
+                                             'tesseract.in', run_idx=0)[0]
+
+    def fit_killed(self, mode):
+        with patch.dict('os.environ', {'FAKE_FIT_MODE': mode}):
+            return tesseract.step3_talys_opt({'talys_output_dir': str(self.out)}, [self.exp],
+                                             'tesseract.in', run_idx=0)[1]
 
     def calls(self):
         path = self.out / 'calls.txt'
@@ -257,6 +264,11 @@ class PipelineFailureTest(unittest.TestCase):
 
     def test_a_fitter_that_exits_nonzero_is_reported(self):
         self.assertEqual(self.fit('fail'), [self.exp.name])
+        self.assertEqual(self.fit_killed('fail'), [])
+
+    def test_a_fitter_stopped_by_killed_talys_is_reported_as_retryable(self):
+        self.assertEqual(self.fit('killed'), [self.exp.name])
+        self.assertEqual(self.fit_killed('killed'), [self.exp.name])
 
     def test_a_fitter_that_exits_zero_without_a_complete_npz_is_reported(self):
         self.assertEqual(self.fit('none'), [self.exp.name])
@@ -294,6 +306,14 @@ class PipelineFailureTest(unittest.TestCase):
              self.assertRaises(SystemExit) as raised:
             tesseract.main()
         self.assertEqual(raised.exception.code, tesseract.EXIT_FIT_FAILED)
+
+        # Every failure was TALYS killed by a signal: the retryable status.
+        with patch.object(sys, 'argv', ['tesseract.py', '--input', str(config), '--run-idx', '0']), \
+             patch.dict('os.environ', {'FAKE_FIT_MODE': 'killed'}), \
+             self.assertRaises(SystemExit) as raised:
+            tesseract.main()
+        self.assertEqual(raised.exception.code, tesseract.EXIT_TALYS_KILLED)
+        self.assertEqual(tesseract.EXIT_TALYS_KILLED, optimizer.EXIT_TALYS_KILLED)
 
         with patch.object(sys, 'argv', ['tesseract.py', '--input', str(config), '--run-idx', '0']), \
              patch.dict('os.environ', {'FAKE_FIT_MODE': 'ok'}):

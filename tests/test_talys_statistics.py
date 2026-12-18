@@ -302,7 +302,7 @@ class ExpTableHeaderParsingTest(unittest.TestCase):
 
 
 class CheckpointTest(unittest.TestCase):
-    def test_final_talys_failure_clears_only_this_fits_checkpoint(self):
+    def test_final_talys_failure_keeps_the_checkpoint_for_a_retry(self):
         for another_fit in (False, True):
             with self.subTest(another_fit=another_fit), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
@@ -337,11 +337,13 @@ class CheckpointTest(unittest.TestCase):
                 xs.assert_called_once()
                 rate.assert_not_called()
                 save.assert_not_called()
-                self.assertIsNone(topt.checkpoint_load(checkpoint, data.stem, ["p1"]))
+                # The best-fit point was evaluated during the fit, so its failure
+                # here is not the parameters' doing (on 2026-12-16 every such
+                # failure was TALYS killed by a signal on one host): keep this
+                # fit's checkpoint for the retry, and leave the other fit alone.
+                self.assertEqual(topt.checkpoint_load(checkpoint, data.stem, ["p1"]), entry)
                 if another_fit:
                     self.assertEqual(topt.checkpoint_load(checkpoint, other_key, ["p1"]), entry)
-                else:
-                    self.assertFalse(Path(checkpoint).exists())
 
     def test_entries_per_fit_in_one_file(self):
         import json
