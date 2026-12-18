@@ -529,11 +529,15 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
         level_density_jpi=getattr(args, "level_density_jpi", "hfb"),
         spin_cutoff_sigma2=getattr(args, "spin_cutoff_sigma2", None))
     # The RIPL-3 .cor file also gives n_high, the last level of the complete
-    # discrete scheme; use it whatever the continuum source.
+    # discrete scheme; use it whatever the continuum source. With a TALYS
+    # continuum the HFB dataset is otherwise never touched, so a missing
+    # data/densities/level-densities-hfb (e.g. a git-archive deploy) used to
+    # drop silently to the "consecutive measured levels" cut and change E_cut
+    # and every summed exit width. residual_cor_path raises if the dataset is
+    # missing; it returns None only for a Z that RIPL-3 has no .cor for.
     cor = ld_info["cor_path"]
     if cor is None:
-        from nucres.config import resolve_data_root
-        cor = residual_cor_path(args.data_root or resolve_data_root(), final_Z)
+        cor = residual_cor_path(args.data_root, final_Z)
     levels, E_cut = discrete_final_states(str(levels_dir), final_Z, final_A,
                                           str(cor) if cor else None)
     E_r_max = float(args.E_max_mev)

@@ -179,6 +179,33 @@ class LevelDensitySourceTest(unittest.TestCase):
         np.testing.assert_allclose(c.N_pos[:-1, k], expected, rtol=1e-9)
         json.dumps(info)  # provenance is JSON-serialisable
 
+    def test_summed_final_state_model_fails_loudly_without_the_hfb_dataset(self):
+        # A git-archive deploy has no data/densities/level-densities-hfb; the
+        # TALYS continuum never touches it, so the .cor (n_high) lookup must
+        # raise rather than silently use the measured-levels cut.
+        import build_ratesmc_input as builder
+        from nucres.final_states import read_levels
+
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as empty:
+            (Path(d) / "Al.lev").write_text(
+                "  13  25    2    0                                                          25Al\n"
+                "   0   0.000000   2.5    1  0                   7.183E+00                 5/2+\n"
+                "   1   0.451700   0.5    1  1                   2.290E-09                 1/2+\n")
+            read_levels.cache_clear()
+            args = Namespace(levels_dir=d, level_density_source="talys_ld2", talys_ld_dir=None,
+                             data_root=Path(empty), hfb_corrections=True, level_density_jpi="hfb",
+                             spin_cutoff_sigma2=None, E_max_mev=3.0, continuum_dU=0.1,
+                             Gamma_o_mean_eV=1.0)
+            try:
+                with self.assertRaisesRegex(FileNotFoundError, "HFB level-density dataset"):
+                    builder._final_state_model(
+                        SimpleNamespace(reaction="22Mg(a,p)25Al"), args,
+                        {"exit_kind": "particle", "ejectile_spin": 0.5, "ejectile_parity": 1},
+                        (12, 26), REPO / "input" / "22Mg(a,p)25Al.txt")
+            finally:
+                read_levels.cache_clear()
+            self.assertEqual(list(Path(empty).iterdir()), [])
+
 
 class MakeTablesScriptTest(unittest.TestCase):
     def test_runs_talys_per_nucleus_and_model_into_the_loader_layout(self):

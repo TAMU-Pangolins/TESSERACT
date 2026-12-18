@@ -1,6 +1,7 @@
 """Verify run provenance: git and COMMIT-file commit lookup, the deploy script and run metadata."""
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ from common import provenance
 
 REPO = Path(__file__).resolve().parent.parent
 DEPLOY = REPO / 'scripts' / 'deploy_commit.sh'
+HFB_FILES = ([f'z{z:03d}.tab' for z in range(8, 110)]
+             + [f'z{z:03d}.cor' for z in range(9, 101)])
 
 
 class CommitLookupTest(unittest.TestCase):
@@ -29,13 +32,18 @@ class CommitLookupTest(unittest.TestCase):
         self._git('-c', 'user.name=Provenance test', '-c', 'user.email=test@example.invalid',
                   'commit', '-q', '-m', 'Fixture commit')
         self.head = self._git('rev-parse', 'HEAD')
+        self.hfb = self.root / 'hfb'
+        self.hfb.mkdir()
+        for name in HFB_FILES:
+            (self.hfb / name).write_text(f'{name}\n')
 
     def _git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True).strip()
 
-    def _deploy(self, dest, *rev):
+    def _deploy(self, dest, *rev, hfb_src=None):
+        env = dict(os.environ, HFB_SRC=str(hfb_src or self.hfb))
         return subprocess.run(['bash', str(self.repo / 'scripts' / 'deploy_commit.sh'), str(dest), *rev],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, env=env)
 
     def test_git_checkout_reports_head_and_tracked_changes_only(self):
         self.assertEqual(provenance.code_commit(self.repo),
@@ -103,6 +111,30 @@ class CommitLookupTest(unittest.TestCase):
         self.assertEqual(self._deploy(dest).returncode, 1)
         self.assertEqual(self._deploy(self.root / 'new', 'no-such-rev').returncode, 1)
         self.assertFalse((self.root / 'new').exists())
+
+    def test_deploy_copies_and_records_the_hfb_dataset(self):
+        dest = self.root / 'code_h'
+        result = self._deploy(dest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        copy = dest / 'data' / 'densities' / 'level-densities-hfb'
+        self.assertEqual(sorted(p.name for p in copy.iterdir()), sorted(HFB_FILES))
+        for name in HFB_FILES:
+            self.assertEqual((copy / name).read_bytes(), (self.hfb / name).read_bytes())
+        manifest = (dest / 'DATA_MANIFEST').read_text().splitlines()
+        self.assertEqual(len(manifest), len(HFB_FILES))
+        self.assertEqual(manifest[0].split()[1], 'z008.tab')
+        self.assertIn(f'hfb_data: {self.hfb} (194 files', (dest / 'COMMIT').read_text())
+        self.assertIs(provenance.manifest_dirty(dest), False)   # data files are not in MANIFEST
+
+    def test_deploy_refuses_a_missing_or_incomplete_hfb_dataset(self):
+        (self.hfb / 'z013.cor').unlink()
+        result = self._deploy(self.root / 'code_i')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('missing or incomplete (1 of 194', result.stderr)
+        self.assertFalse((self.root / 'code_i').exists())
+        result = self._deploy(self.root / 'code_j', hfb_src=self.root / 'no-such-dir')
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse((self.root / 'code_j').exists())
 
 
 class RecordTest(unittest.TestCase):

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -25,6 +26,9 @@ CHECKOUT_DATA_ROOT = (
     / "densities"
     / "level-densities-hfb"
 )
+
+
+_warned_cache_fallback = False
 
 
 def store_data_root(path: Path) -> None:
@@ -58,6 +62,15 @@ def _default_data_root() -> Path:
     """
     if CHECKOUT_DATA_ROOT.exists():
         return CHECKOUT_DATA_ROOT
+    global _warned_cache_fallback
+    if not _warned_cache_fallback:
+        _warned_cache_fallback = True
+        print(
+            f"[nucres] WARNING: {CHECKOUT_DATA_ROOT} does not exist (git-archive deploy?); "
+            f"using the user cache {CACHE_DATA_ROOT} for the HFB tables. Set "
+            f"{ENV_VAR} to pin the dataset.",
+            file=sys.stderr,
+        )
     try:
         CACHE_DATA_ROOT.mkdir(parents=True, exist_ok=True)
     except OSError as exc:  # pragma: no cover - depends on host permissions

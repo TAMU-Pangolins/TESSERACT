@@ -358,5 +358,35 @@ class FinalStateModel:
 
 
 def residual_cor_path(data_root, Z: int) -> Optional[str]:
-    p = Path(data_root) / f"z{int(Z):03d}.cor"
-    return str(p) if p.exists() else None
+    """
+    Path of the RIPL-3 zZZZ.cor file (n_high of the discrete scheme) for Z.
+
+    `data_root` None (or empty) resolves like the HFB level-density source
+    ($NUCRES_DATA_ROOT, ~/.nucres/config.json, the checkout's
+    data/densities/level-densities-hfb, then the user cache). Raises
+    FileNotFoundError unless that directory holds the complete HFB dataset
+    (102 .tab + 92 .cor); it never downloads, since concurrent condor jobs
+    would race on the same directory. A missing dataset (e.g. a git-archive
+    deploy, 2026-12-18) used to return None silently, which drops
+    `discrete_final_states` to the "consecutive measured levels" cut and
+    changes E_cut and every summed exit width.
+
+    Returns None only when the dataset is complete and RIPL-3 has no .cor
+    file for this Z (Z < 9 or Z > 100, e.g. an oxygen residual): the
+    measured-levels cut is then the intended behaviour, as before.
+    """
+    from .config import resolve_data_root
+    from .data import COR_Z_RANGE, _dataset_complete
+
+    root = Path(data_root).expanduser() if data_root else resolve_data_root()
+    if not _dataset_complete(root):
+        raise FileNotFoundError(
+            f"HFB level-density dataset missing or incomplete at {root} (need z008-z109.tab "
+            f"and z009-z100.cor); the RIPL-3 .cor files give n_high, the discrete-level cut "
+            f"of the summed exit widths. Run python download_data.py, deploy with "
+            f"scripts/deploy_commit.sh (which copies the dataset), or set NUCRES_DATA_ROOT "
+            f"or --data-root to a complete copy."
+        )
+    if int(Z) not in COR_Z_RANGE:
+        return None
+    return str(root / f"z{int(Z):03d}.cor")
