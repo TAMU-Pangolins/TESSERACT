@@ -618,7 +618,8 @@ def _summed_width_model(kind: str, final_Z: int, final_A: int, S_exit_mev: float
             ejectile_parity=ejectile["parity"], pen=pen,
             gamma2_mean_eV=float(gamma2_mean_eV))
     else:
-        model = FinalStateModel(**common, compound_record=record, compound_A=final_A)
+        model = FinalStateModel(**common, compound_record=record, compound_A=final_A,
+                                gamma_width_scale=_gamma_width_scale(args))
     model.level_density_info = {
         "Z": final_Z, "A": final_A, "source": ld_info["source"],
         "table": ld_info["tab_path"], "cor_path": cor,
@@ -628,6 +629,19 @@ def _summed_width_model(kind: str, final_Z: int, final_A: int, S_exit_mev: float
           f"up to {E_cut:.3f} MeV, {ld_info['source']} continuum ({ld_info['tab_path']}) above "
           f"({continuum.U.size} bins of {getattr(args, 'continuum_dU', 0.1)} MeV).")
     return model
+
+
+def _gamma_width_scale(args) -> float:
+    """
+    --gamma-width-scale: factor on every summed-model gamma width (the gamma
+    exit G2 of an (a,g)-type reaction, a gamma G3, the gamma lumped into a
+    particle G3). Particle widths are never scaled. Default 1.0 (unchanged).
+    """
+    raw = getattr(args, "gamma_width_scale", 1.0)
+    scale = 1.0 if raw is None else float(raw)
+    if not (math.isfinite(scale) and scale > 0.0):
+        raise ValueError(f"--gamma-width-scale must be finite and positive; got {raw!r}.")
+    return scale
 
 
 # Third decay channel (RatesMC G3). Its widths come from a separate RNG
@@ -1262,6 +1276,7 @@ def _parse_template_metadata(lines: List[str]) -> TemplateMetadata:
 
 
 def build_ratesmc_input(args) -> None:
+    gamma_width_scale = _gamma_width_scale(args)   # validated before any work
     template_path, output_arg, output_dir = _resolve_paths(
         args.template, args.output, args.output_dir
     )
@@ -1356,6 +1371,12 @@ def build_ratesmc_input(args) -> None:
         if ch3["mode"] == "ratesmc_ch3_particle" and getattr(args, "keep_upper_limits", False):
             raise ValueError("--keep-upper-limits cannot be combined with a particle third "
                              "channel: the template's upper-limit G3 widths are gamma widths.")
+    if gamma_width_scale != 1.0 and not (
+            (summed and exit_settings.get("exit_kind") == "gamma")
+            or ch3["kind"] == "gamma" or ch3.get("lump_gamma")):
+        print(f"[warning] --gamma-width-scale {gamma_width_scale:g} has no effect: this run has "
+              "no summed-model gamma width (no summed gamma exit, no gamma or lumped-gamma "
+              "third channel).", flush=True)
     entrance = _entrance_settings(args, metadata, template_path, s1_val, s2_val,
                                   int(projectile_parity) * int(target_parity))
     entrance_l_values = entrance.pop("_l_values")
@@ -1584,6 +1605,8 @@ def build_ratesmc_input(args) -> None:
                                     else unitarity_limit) if ch3["kind"] is not None else None,
                 **ch3_info,
             },
+            # only when set, so default metadata is unchanged
+            **({"gamma_width_scale": gamma_width_scale} if gamma_width_scale != 1.0 else {}),
             "levels_dir": str(args.levels_dir) if getattr(args, "levels_dir", None) is not None else None,
             "continuum_dU": getattr(args, "continuum_dU", 0.1),
             "final_state_level_density": final_state_ld,
@@ -2214,6 +2237,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--g3-unitarity-limit", type=float, default=None,
         help="Unitarity cap of the third-channel particle final states (default: --unitarity-limit).",
+    )
+    p.add_argument(
+        "--gamma-width-scale", type=float, default=1.0,
+        help="Factor on every summed-model gamma width: the gamma exit (G2) of a gamma exit "
+             "channel, a gamma third channel and the gamma lumped into a particle G3. "
+             "Particle widths are unchanged. Default 1.0; truth v2 uses 1/2.41 = 0.414938 "
+             "(RIPL-3 <Gamma_gamma>, see docs/configuration.md).",
     )
     p.add_argument(
         "--g3-lump-gamma", action=argparse.BooleanOptionalAction, default=True,

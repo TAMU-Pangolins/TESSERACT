@@ -444,6 +444,145 @@ class RebuildTest(unittest.TestCase):
                        "--g3-theta2-mean", "0.0045", "--keep-upper-limits")
 
 
+# G3-on golden .in files written by commit c256f95 (before gamma_width_scale):
+# name -> (golden case, extra arguments).
+G3_GOLDEN = {
+    "ap_summed_g3_gamma": ("ap_summed", ["--third-channel", "auto"]),
+    "ap_na23_summed_g3_n": ("ap_na23_summed", ["--third-channel", "n", "--g3-theta2-mean", "0.0045"]),
+}
+
+
+def _build_with_output(name, output, *extra):
+    """_build, returning the printed lines too."""
+    with mock.patch.object(builder, "make_penetrability_interp", fake_pen.make_penetrability_interp), \
+         mock.patch.object(builder, "penetrability_P_l_mev", fake_pen.penetrability_P_l_mev), \
+         mock.patch("sys.argv", ["build_ratesmc_input.py", *_argv(name, *extra),
+                                 "--output", str(output)]), \
+         mock.patch("builtins.print") as printed:
+        builder.build_ratesmc_input(builder.parse_args())
+    return [" ".join(str(a) for a in c.args) for c in printed.call_args_list]
+
+
+def _assert_scaled(on, off, s):
+    """on == s * off to the printed precision (widths are written as %.3e)."""
+    on, off = np.asarray(on, dtype=float), np.asarray(off, dtype=float)
+
+    def half_ulp(x):
+        return 0.5 * 10.0 ** (np.floor(np.log10(np.abs(x))) - 3)
+
+    np.testing.assert_array_less(np.abs(on - s * off), half_ulp(on) + s * half_ulp(off) + 1e-300)
+
+
+class GammaWidthScaleTest(unittest.TestCase):
+    """--gamma-width-scale: default byte identity, exact scaling of the gamma widths only."""
+
+    SAME = ["Ecm", "Jr", "G1", "DG1", "L1", "L2", "Exf"]
+
+    def test_default_reproduces_c256f95_with_a_third_channel(self):
+        with tempfile.TemporaryDirectory() as d:
+            for name, (case, extra) in G3_GOLDEN.items():
+                golden = (FIXTURES / "golden_c256f95" / f"{name}.in").read_bytes()
+                with self.subTest(case=name):
+                    out = _build(case, Path(d) / f"{name}.in", *extra)
+                    self.assertEqual(out.read_bytes(), golden)
+                    meta = json.loads(out.with_name(f"{name}_meta.json").read_text())
+                    self.assertNotIn("gamma_width_scale", meta["common"])
+                    out = _build(case, Path(d) / f"{name}_1.in", *extra, "--gamma-width-scale", "1.0")
+                    self.assertEqual(out.read_bytes(), golden)
+
+    def test_default_reproduces_b838ed8_for_the_summed_gamma_exit(self):
+        golden = (FIXTURES / "golden_b838ed8" / "ag_summed.in").read_bytes()
+        with tempfile.TemporaryDirectory() as d:
+            out = _build("ag_summed", Path(d) / "ag.in", "--gamma-width-scale", "1")
+            self.assertEqual(out.read_bytes(), golden)
+
+    def _pair(self, case, extra, s):
+        with tempfile.TemporaryDirectory() as d:
+            off = extract_data(_build(case, Path(d) / "off.in", *extra))
+            out = _build(case, Path(d) / "on.in", *extra, "--gamma-width-scale", repr(s))
+            on = extract_data(out)
+            meta = json.loads(out.with_name("on_meta.json").read_text())
+        self.assertEqual(meta["common"]["gamma_width_scale"], s)
+        self.assertEqual(len(off), len(on))
+        for column in self.SAME:
+            np.testing.assert_array_equal(off[column].to_numpy(), on[column].to_numpy(), column)
+        return off, on
+
+    def test_summed_gamma_exit_g2_scales(self):
+        for s in (0.5, 1.0 / 2.41):
+            with self.subTest(scale=s):
+                off, on = self._pair("ag_summed", [], s)
+                self.assertTrue((off["G2"] > 0).all())
+                _assert_scaled(on["G2"], off["G2"], s)
+
+    def test_gamma_third_channel_scales_and_particle_exit_does_not(self):
+        for s in (0.5, 1.0 / 2.41):
+            with self.subTest(scale=s):
+                off, on = self._pair(*G3_GOLDEN["ap_summed_g3_gamma"], s)
+                np.testing.assert_array_equal(off["G2"].to_numpy(), on["G2"].to_numpy())
+                np.testing.assert_array_equal(off["L3"].to_numpy(), on["L3"].to_numpy())
+                self.assertTrue((off["G3"] > 0).all())
+                _assert_scaled(on["G3"], off["G3"], s)
+
+    def test_lumped_gamma_scales_below_the_particle_threshold(self):
+        case, extra = G3_GOLDEN["ap_na23_summed_g3_n"]
+        rx = load_reaction_params(REPO / "tests/fixtures/truth_v2/templates/23Na(a,p)26Mg.txt")
+        q = rx.S_proj_mev * 1e3 - 13058.043   # S_n(27Al), AME2020
+        for s in (0.5, 1.0 / 2.41):
+            with self.subTest(scale=s):
+                off, on = self._pair(case, extra, s)
+                np.testing.assert_array_equal(off["G2"].to_numpy(), on["G2"].to_numpy())
+                np.testing.assert_array_equal(off["L3"].to_numpy(), on["L3"].to_numpy())
+                below = (off["Ecm"] + q < 0.0).to_numpy()
+                self.assertTrue(below.any() and (~below).any())
+                g_off, g_on = off["G3"].to_numpy(), on["G3"].to_numpy()
+                self.assertTrue((g_off[below] > 0).all())
+                _assert_scaled(g_on[below], g_off[below], s)
+                # above it G3 = particle + scaled gamma
+                self.assertTrue((g_on[~below] <= g_off[~below]).all())
+
+    def test_run_without_a_summed_gamma_width_warns_and_is_unchanged(self):
+        golden = (FIXTURES / "golden_b838ed8" / "ap_summed.in").read_bytes()
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "ap.in"
+            printed = _build_with_output("ap_summed", out, "--gamma-width-scale", "0.5")
+            self.assertEqual(out.read_bytes(), golden)
+        self.assertTrue(any("--gamma-width-scale 0.5 has no effect" in line for line in printed))
+
+    def test_invalid_values_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            for bad in ("0", "-0.5", "nan", "inf"):
+                with self.subTest(scale=bad), self.assertRaisesRegex(ValueError, "--gamma-width-scale"):
+                    _build("ag_summed", Path(d) / "bad.in", "--gamma-width-scale", bad)
+
+    def test_tesseract_passes_the_key_only_when_set(self):
+        def command(resonance):
+            calls = []
+
+            class Done:
+                returncode = 0
+
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(tesseract.subprocess, "run",
+                                      lambda cmd: calls.append(cmd) or Done()), \
+                    mock.patch.object(tesseract, "_merge_stage_run_meta", lambda *a, **k: None):
+                tesseract.step1_build_ratesmc(
+                    {"reaction": "22Ne(a,g)26Mg"},
+                    {"input_dir": str(REPO / "input"), "output_dir": d, "seed": "5", **resonance})
+            return calls[0]
+
+        self.assertNotIn("--gamma-width-scale", command({}))
+        cmd = command({"gamma_width_scale": "0.414938"})
+        self.assertEqual(cmd[cmd.index("--gamma-width-scale") + 1], "0.414938")
+        raw = {"resonance": {"gamma_width_scale": "0.414938"}}
+        with mock.patch.object(tesseract, "provenance_record", return_value={"commit": "x"}):
+            record, _ = tesseract._code_provenance(raw, "config.in", "python")
+        self.assertEqual(record["gamma_width_scale"], 0.414938)
+        with mock.patch.object(tesseract, "provenance_record", return_value={"commit": "x"}):
+            record, _ = tesseract._code_provenance({}, "config.in", "python")
+        self.assertNotIn("gamma_width_scale", record)
+
+
 class TesseractPlumbingTest(unittest.TestCase):
     def test_gamma_exit_needs_an_explicit_theta2(self):
         self.assertEqual(tesseract._third_channel_args({"third_channel": "auto"}, "0.0045",

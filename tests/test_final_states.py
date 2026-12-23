@@ -94,6 +94,74 @@ class FinalStatesTest(unittest.TestCase):
         self.assertEqual(same, [m.exit_width(1.0, 2.0, 1, np.random.default_rng(7)).Gamma_eV])
 
 
+class GammaWidthScaleTest(unittest.TestCase):
+    """gamma_width_scale multiplies every gamma mean (and draw) width; particles are untouched."""
+
+    J = np.array([0.0, 1.0, 2.0])
+
+    def _gamma(self, **kw):
+        from nucres.final_states import Continuum, FinalStateModel, Level
+
+        block = SimpleNamespace(U=np.array([0.0, 20.0]), rho_J=np.full((2, 3), 50.0))
+        record = SimpleNamespace(positive=block, negative=block)
+        levels = [Level(0.0, 0.0, 1, True), Level(1.8, 2.0, 1, True)]
+        cont = Continuum(U=np.array([5.0, 6.0]), J=self.J, N_pos=np.full((2, 3), 3.0),
+                         N_neg=np.full((2, 3), 3.0))
+        return FinalStateModel("gamma", 12, 26, levels, cont, S_proj=10.615,
+                               compound_record=record, compound_A=26, **kw)
+
+    def _particle(self, **kw):
+        from nucres.final_states import Continuum, FinalStateModel, Level
+
+        J = np.array([0.5, 1.5, 2.5])
+        cont = Continuum(U=np.array([1.0]), J=J, N_pos=np.array([[0.0, 4.0, 0.0]]),
+                         N_neg=np.zeros((1, 3)))
+        P = {l: (lambda E, l=l: np.full_like(np.asarray(E, dtype=float), 10.0 ** -(l + 2)))
+             for l in range(9)}
+        return FinalStateModel("particle", 13, 25, [Level(0.0, 2.5, 1, True)], cont,
+                               S_proj=9.166, S_exit=5.514, pen=lambda l: P[l],
+                               gamma2_mean_eV=100.0, **kw)
+
+    def test_default_is_one(self):
+        self.assertEqual(self._gamma().gamma_width_scale, 1.0)
+
+    def test_gamma_means_and_draws_scale_exactly(self):
+        U = np.array([0.0, 1.8, 5.0, 6.0])
+        with mock.patch("nucres.final_states.spin_grid", return_value=self.J):
+            base = self._gamma()
+            for s in (0.5, 1.0 / 2.41):
+                with self.subTest(scale=s):
+                    model = self._gamma(gamma_width_scale=s)
+                    for J, pi, J_f, pi_f in ((1.0, -1, 0.0, 1), (2.0, 1, 2.0, 1), (1.0, 1, 2.0, 1)):
+                        m0, L0 = base._means(J, pi, J_f, pi_f, U, 0.8, 1e-3)
+                        m1, L1 = model._means(J, pi, J_f, pi_f, U, 0.8, 1e-3)
+                        self.assertEqual(L0, L1)
+                        np.testing.assert_allclose(m1, s * m0, rtol=1e-12, atol=0.0)
+                    for E_r, J, pi in ((0.8, 1.0, -1), (0.9, 2.0, 1)):
+                        w0 = base.exit_width(E_r, J, pi, np.random.default_rng(5))
+                        w1 = model.exit_width(E_r, J, pi, np.random.default_rng(5))
+                        self.assertGreater(w0.Gamma_eV, 0.0)
+                        np.testing.assert_allclose(w1.Gamma_eV, s * w0.Gamma_eV, rtol=1e-12)
+                        self.assertEqual((w1.L, w1.Exf_MeV, w1.n_open), (w0.L, w0.Exf_MeV, w0.n_open))
+
+    def test_particle_widths_are_never_scaled(self):
+        base, model = self._particle(), self._particle(gamma_width_scale=0.5)
+        E = np.array([0.0, 1.0])
+        np.testing.assert_array_equal(model._means(2.0, 1, 2.5, 1, E, 1.0, None)[0],
+                                      base._means(2.0, 1, 2.5, 1, E, 1.0, None)[0])
+        self.assertEqual(model.exit_width(1.0, 2.0, 1, np.random.default_rng(3)),
+                         base.exit_width(1.0, 2.0, 1, np.random.default_rng(3)))
+
+    def test_invalid_scale_is_rejected(self):
+        for bad in (0.0, -0.5, float("nan"), float("inf")):
+            with self.subTest(scale=bad), self.assertRaisesRegex(ValueError, "gamma_width_scale"):
+                self._gamma(gamma_width_scale=bad)
+        for bad in (0.0, -1.0, float("nan")):
+            with self.subTest(cli=bad), self.assertRaisesRegex(ValueError, "--gamma-width-scale"):
+                builder._gamma_width_scale(Namespace(gamma_width_scale=bad))
+        self.assertEqual(builder._gamma_width_scale(Namespace()), 1.0)
+
+
 class FinalStateContinuumTest(unittest.TestCase):
     def test_partial_final_bin_preserves_all_states(self):
         block = SimpleNamespace(U=np.array([0.0, 2.0]), rho_J=np.ones((2, 50)))

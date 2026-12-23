@@ -308,6 +308,11 @@ def _code_provenance(raw: dict, input_path: str, python_exec: str):
     resonance_cfg = raw.get("resonance", {}) or {}
     record["truth_model_version"] = resonance_cfg.get("truth_model_version")
     record["third_channel"] = str(resonance_cfg.get("third_channel", "none")).strip().lower()
+    if "gamma_width_scale" in resonance_cfg:   # only when set: default records unchanged
+        try:
+            record["gamma_width_scale"] = float(resonance_cfg["gamma_width_scale"])
+        except (TypeError, ValueError):   # the builder rejects it; record it as given
+            record["gamma_width_scale"] = resonance_cfg["gamma_width_scale"]
     if _bool(raw.get("basics", {}).get("require_clean_code"), False) and (
             record["commit"] == "unknown" or record["dirty"] is not False):
         sys.exit(f"[basics] require_clean_code = true, but the code in {_SCRIPT_DIR} is "
@@ -529,6 +534,7 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                               ('int_lowest_n', '--int-lowest-n'),
                               ('int_min_width_ratio', '--int-min-width-ratio'),
                               ('exit_width_model', '--exit-width-model'),
+                              ('gamma_width_scale', '--gamma-width-scale'),
                               ('levels_dir', '--levels-dir'),
                               ('continuum_dU', '--continuum-dU'),
                               ('target_parity', '--target-parity'),

@@ -14,6 +14,9 @@ Porter-Thomas (chi^2, nu = 1) draw about that state's mean partial width:
   parity change, L <= 2), D = 1 / rho_Jpi of the resonance from HFB.
   f_E1, f_E2: standard Lorentzians with RIPL giant-resonance systematics;
   f_M1: constant, from the Kopecky-Uhl ratio to f_E1 at 7 MeV.
+  gamma_width_scale (default 1.0) multiplies every gamma <Gamma_f>; truth v2
+  uses 1/2.41, a data-based rescaling to RIPL-3 <Gamma_gamma> (see
+  docs/configuration.md). Particle widths are never scaled.
 
 Final states: the discrete levels of the TALYS/RIPL level file up to the
 level to which the scheme is complete (n_high in the RIPL .cor file, or the
@@ -254,14 +257,19 @@ class FinalStateModel:
     S_proj, S_exit: separation energies (MeV) from the template.
     particle exits: ejectile spin/parity, penetrability factory pen(l) ->
       callable P(E), and the mean reduced width (eV) per final state.
-    gamma exits: compound HFB record (for D) and its A.
+    gamma exits: compound HFB record (for D) and its A; gamma_width_scale
+      multiplies every mean gamma width (ignored for particle exits).
     """
 
     def __init__(self, kind, final_Z, final_A, levels: Sequence[Level], continuum: Continuum,
                  S_proj, S_exit=0.0, ejectile_spin=0.5, ejectile_parity=1,
                  pen=None, gamma2_mean_eV=None, compound_record=None, compound_A=None,
-                 l_max=8):
+                 l_max=8, gamma_width_scale: float = 1.0):
+        scale = float(gamma_width_scale)
+        if not (np.isfinite(scale) and scale > 0.0):
+            raise ValueError(f"gamma_width_scale must be finite and positive; got {gamma_width_scale!r}.")
         self.kind = kind
+        self.gamma_width_scale = scale
         self.Z, self.A = int(final_Z), int(final_A)
         self.levels = list(levels)
         self.cont = continuum
@@ -298,6 +306,8 @@ class FinalStateModel:
             m = np.where(Eg > 0.0,
                          strength(XL, np.clip(Eg, 1e-6, None), self.A, self.Z)
                          * np.clip(Eg, 0.0, None) ** (2 * L + 1) * D_mev * 1e6, 0.0)
+            if self.gamma_width_scale != 1.0:   # default: untouched, byte-identical
+                m = m * self.gamma_width_scale
             return m, L
         l = self._l_particle(J, pi, self.s_e, self.pi_e, J_f, pi_f, self.l_max)
         if l is None:
