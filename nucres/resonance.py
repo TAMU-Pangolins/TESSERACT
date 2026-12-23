@@ -110,6 +110,13 @@ class Resonance:
         this level, when it depends on the level (the strength-function
         entrance model and/or the summed-l factor); None means the global
         mean (`Gamma_i_mean_eV`). Used by the unitarity cap.
+    Gamma_3 : float or None
+        Third-channel partial width in eV at `E_r` (RatesMC column G3), set
+        by the third-decay-channel model (`third_channel` in
+        build_ratesmc_input.py); None means no third channel (G3 = 0).
+    channel3 : str or None
+        What `Gamma_3` describes: "g" (gamma rays), "n", "p" or "a" (a
+        particle, possibly with the gamma width lumped in); None without one.
     """
 
     E_r: float  # eV
@@ -127,6 +134,8 @@ class Resonance:
     Exf_keV: Optional[float] = None  # populated final-state excitation energy, keV
     theta2_i: Optional[float] = None  # entrance theta^2 (export Int selection only)
     Gamma_i_mean: Optional[float] = None  # per-level PT mean of the entrance reduced width, eV
+    Gamma_3: Optional[float] = None  # third-channel partial width at E_r, eV (RatesMC G3)
+    channel3: Optional[str] = None  # "g", "n", "p" or "a": what Gamma_3 describes
 
 
 def channel_radius_fm(A1, A2, r0=1.25):

@@ -1,0 +1,31 @@
+{
+  "_comment": "build_ratesmc_input.py arguments of the golden .in files, generated with commit b838ed8 (before the third decay channel). Paths are relative to the repository root; {levels} is tests/fixtures/truth_v2/levels.",
+  "cases": {
+    "ap_summed": ["--template", "input/22Mg(a,p)25Al.txt", "--E-min-mev", "0.5", "--E-max-mev", "3.0",
+                  "--Gamma-i-mean-eV", "17000.0", "--Gamma-o-mean-eV", "4.6", "--seed", "11",
+                  "--exit-width-model", "summed", "--levels-dir", "{levels}", "--level-density-source", "talys_ld1",
+                  "--entrance-width-model", "strength_function", "--s-alpha", "0.09", "--entrance-theta2-max", "0.03",
+                  "--unitarity-limit", "1.0", "--spacing-model", "wigner", "--int-width-cutoff", "0.01",
+                  "--entrance-wigner-eV", "1.0e6", "--n-density-points", "2001"],
+    "an_summed": ["--template", "input/22Ne(a,n)25Mg.txt", "--E-min-mev", "0.5", "--E-max-mev", "2.0",
+                  "--Gamma-i-mean-eV", "17000.0", "--Gamma-o-mean-eV", "15.0", "--seed", "12",
+                  "--exit-width-model", "summed", "--levels-dir", "{levels}", "--level-density-source", "talys_ld1",
+                  "--entrance-width-model", "strength_function", "--s-alpha", "0.09", "--entrance-theta2-max", "0.03",
+                  "--unitarity-limit", "1.0", "--spacing-model", "wigner", "--int-width-cutoff", "0.01",
+                  "--entrance-wigner-eV", "1.0e6"],
+    "ag_summed": ["--template", "input/22Ne(a,g)26Mg.txt", "--E-min-mev", "0.5", "--E-max-mev", "1.5",
+                  "--Gamma-i-mean-eV", "17000.0", "--Gamma-o-mean-eV", "15.0", "--seed", "13",
+                  "--exit-width-model", "summed", "--levels-dir", "{levels}", "--level-density-source", "talys_ld1",
+                  "--entrance-width-model", "strength_function", "--s-alpha", "0.09", "--entrance-theta2-max", "0.03",
+                  "--unitarity-limit", "1.0", "--spacing-model", "wigner", "--int-width-cutoff", "0.01",
+                  "--entrance-wigner-eV", "1.0e6"],
+    "ap_na23_summed": ["--template", "tests/fixtures/truth_v2/templates/23Na(a,p)26Mg.txt", "--E-min-mev", "0.5", "--E-max-mev", "3.5",
+                  "--Gamma-i-mean-eV", "17000.0", "--Gamma-o-mean-eV", "4.6", "--seed", "14",
+                  "--exit-width-model", "summed", "--levels-dir", "{levels}", "--level-density-source", "talys_ld1",
+                  "--entrance-width-model", "strength_function", "--s-alpha", "0.09", "--entrance-theta2-max", "0.03",
+                  "--unitarity-limit", "1.0", "--spacing-model", "wigner", "--int-width-cutoff", "0.01",
+                  "--entrance-wigner-eV", "1.0e6"],
+    "ap_ground_state": ["--template", "input/22Mg(a,p)25Al.txt", "--E-min-mev", "0.5", "--E-max-mev", "3.0",
+                  "--Gamma-i-mean-eV", "17000.0", "--Gamma-o-mean-eV", "4.6", "--seed", "15"]
+  }
+}

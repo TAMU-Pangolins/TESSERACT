@@ -48,7 +48,8 @@ class RatesMCExportOptions:
         J = 10 state with Gamma ~ 3e-14 eV at 0.7 MeV ran > 12 h), and their
         tails are negligible.
     include_g3 : bool
-        Whether the optional third-width columns should be retained.
+        Kept for compatibility; no effect. G3 is `Resonance.Gamma_3` (0 when
+        it is None), written whenever the third-channel model set it.
     include_corr_frac : bool
         Whether to emit the `Corr/Frac` column.
     corr_frac_value : int
@@ -62,6 +63,13 @@ class RatesMCExportOptions:
         temperature).
     min_exit_sigmas : float
         Minimum exit energy in units of DEcm when `exit_q_keV` is set.
+    ch3_q_keV : float or None
+        Channel-3 energy offset (keV) of a particle third channel: its
+        energy at Ecm is Ecm + ch3_q_keV (S_proj - S_3, ground state, as
+        RatesMC reads it). When set, a row with G3 > 0 also has its DEcm
+        capped at that energy divided by `min_exit_sigmas`, so the sampled
+        Ecm cannot close the third channel. None for a gamma third channel
+        (always open) or none at all.
     j_proj, j_targ : float or None
         Optional spin overrides used in the statistical factor.
     precision : int
@@ -87,7 +95,7 @@ class RatesMCExportOptions:
     int_theta2_min: float = 0.1
     int_lowest_n: int = 20
     int_min_width_ratio: float = 1e-12
-    # Whether to keep G3 columns; when False, G3 and DG3 are zeroed
+    # No effect (compatibility): G3 is Resonance.Gamma_3, 0 when unset
     include_g3: bool = False
     # Include Corr/Frac column when template expects it.
     include_corr_frac: bool = False
@@ -96,6 +104,8 @@ class RatesMCExportOptions:
     # Exit-channel Q value (keV); caps DEcm so sampled Ecm keeps the exit open
     exit_q_keV: Optional[float] = None
     min_exit_sigmas: float = 10.0
+    # Channel-3 energy offset (keV) of a particle third channel; caps DEcm too
+    ch3_q_keV: Optional[float] = None
     # Optional override of projectile/target spins used in the statistical factor
     j_proj: Optional[float] = None
     j_targ: Optional[float] = None
@@ -209,7 +219,7 @@ def omega_gamma(
         j_proj if j_proj is not None else res.s1,
         j_targ if j_targ is not None else res.s2,
     )
-    gt = res.Gamma_i + res.Gamma_o
+    gt = res.Gamma_i + res.Gamma_o + (res.Gamma_3 or 0.0)
     if gt <= 0.0:
         return 0.0
     return g * (res.Gamma_i * res.Gamma_o) / gt
@@ -248,6 +258,11 @@ def resonance_to_row(res: Resonance, opts: RatesMCExportOptions,
         exit_energy_keV = Ecm_keV + opts.exit_q_keV - Exf_keV
         if exit_energy_keV > 0.0:
             DEcm = min(DEcm, exit_energy_keV / opts.min_exit_sigmas)
+    G3 = res.Gamma_3 if res.Gamma_3 is not None else 0.0
+    if opts.ch3_q_keV is not None and DEcm > 0.0 and G3 > 0.0:
+        ch3_energy_keV = Ecm_keV + opts.ch3_q_keV
+        if ch3_energy_keV > 0.0:
+            DEcm = min(DEcm, ch3_energy_keV / opts.min_exit_sigmas)
 
     if opts.use_strength:
         wg_val = omega_gamma(res, opts.j_proj, opts.j_targ)
@@ -261,12 +276,7 @@ def resonance_to_row(res: Resonance, opts: RatesMCExportOptions,
     G2 = res.Gamma_o if not opts.use_strength else res.Gamma_o
     DG2 = _frac_unc(G2, opts.default_frac_unc)
 
-    if opts.include_g3:
-        G3 = 0.0
-        DG3 = 0.0
-    else:
-        G3 = 0.0
-        DG3 = 0.0
+    DG3 = _frac_unc(G3, opts.default_frac_unc)
 
     integration_flag = opts.int_flag
     if opts.int_width_cutoff is not None and res.E_r > 0.0:

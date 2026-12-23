@@ -10,6 +10,14 @@ RatesMC reference rate describe the same physics. Bin averages are exact
 integrals of each resonance over each bin; the "unintegrated" file is the
 cross section sampled on a uniform grid, for plotting only (resonances much
 narrower than its spacing are not resolved there).
+
+A third decay channel (RatesMC G3, build_ratesmc_input.py --third-channel)
+enters every cross section as competition in the total width. A particle
+third channel run by the patched RatesMC is described by the
+<reaction>.ch3.json sidecar beside the .in, which is read automatically so
+that its widths have that particle's energy dependence. --also-channel3
+also writes the bin-averaged cross section into the third channel,
+sigma(entrance -> G3), for branching tests.
 """
 
 import numpy as np
@@ -22,7 +30,9 @@ from pathlib import Path
 from common.atomic_io import atomic_open, atomic_savetxt, exit_on_sigterm, run_exiting_on_host_failure
 from nucres.resonance import alpha_omp_metadata
 from nucres.reaction_names import file_stem
-from nucres.resonance_sum import ResonanceSum, rows_from_dataframe
+from nucres.resonance_sum import (
+    ResonanceSum, apply_channel3_sidecar, channel3_sidecar_path, rows_from_dataframe,
+)
 from extract_resonance_data import extract_data, load_reaction_params
 
 
@@ -35,10 +45,13 @@ def bin_edges(E_min, E_max, dE):
     return E_min + dE * np.arange(n_bins + 1)
 
 
-def binned_cross_section(res_sum, E_min, E_max, dE):
-    """(bin centres [MeV], bin-averaged cross section [mb]) for bins of width dE."""
+def binned_cross_section(res_sum, E_min, E_max, dE, channel=1):
+    """(bin centres [MeV], bin-averaged cross section [mb]) for bins of width dE.
+
+    channel 1: the reaction (entrance -> exit); 2: entrance -> third channel.
+    """
     edges = bin_edges(E_min, E_max, dE)
-    integrals = res_sum.bin_integrals(edges)          # b MeV
+    integrals = res_sum.bin_integrals(edges, channel=channel)   # b MeV
     centres = 0.5 * (edges[:-1] + edges[1:])
     return centres, integrals / np.diff(edges) * 1e3  # mb
 
@@ -90,6 +103,10 @@ def main():
     parser.add_argument("--jwkb-radial-npts", dest="jwkb_radial_npts",
                         type=int, default=2400,
                         help="Radial samples for each JWKB action integral.")
+    parser.add_argument("--also-channel3", dest="also_channel3", action="store_true",
+                        default=False,
+                        help="Also write the bin-averaged cross section into the third "
+                             "channel (G3), <stem>_integrated_xs_ch3_dE_<dE>.csv.")
     args = parser.parse_args()
 
     if args.unint_dir is None:
@@ -116,7 +133,7 @@ def main():
     # Load resonances and the reaction header
     # ------------------------------------------------
     df   = extract_data(infile)
-    rxn  = load_reaction_params(infile)
+    rxn  = apply_channel3_sidecar(load_reaction_params(infile), infile)
     rows = rows_from_dataframe(df)
     res_sum = ResonanceSum(
         rxn, rows, args.E_min, args.E_max,
@@ -152,6 +169,11 @@ def main():
         "jwkb_radial_npts": int(args.jwkb_radial_npts),
         "cross_section_model": "RatesMC Breit-Wigner (entrance and exit widths energy-dependent)",
         "integrated_xs_method": "exact per-resonance bin integrals",
+        "third_channel_sidecar": (str(channel3_sidecar_path(infile))
+                                  if channel3_sidecar_path(infile).is_file() else None),
+        "third_channel_particle": ({"Z": rxn.ch3_Z, "M_u": rxn.ch3_M, "S_mev": rxn.ch3_S_mev}
+                                   if rxn.ch3_Z is not None else None),
+        "also_channel3": bool(args.also_channel3),
     }
     if args.penetrability_model == "jwkb_real_omp":
         common_meta.update(alpha_omp_metadata(args.omp_model))
@@ -217,6 +239,18 @@ def main():
                 fmt="%.4e"
             )
             print(f"Saved integrated cross sections to {outfile}")
+            if args.also_channel3:
+                _, xs3 = binned_cross_section(res_sum, args.E_min, args.E_max, dE, channel=2)
+                outfile3 = os.path.join(
+                    args.output_dir, f"{stem}_integrated_xs_ch3_dE_{dE}{tag_suffix}.csv")
+                atomic_savetxt(
+                    outfile3,
+                    np.column_stack((E_bins, xs3)),
+                    delimiter=",",
+                    header=f"E (MeV),sigma third channel (mb)| dE={dE}",
+                    fmt="%.4e"
+                )
+                print(f"Saved third-channel cross sections to {outfile3}")
 
     implicit_meta = {"reaction": reaction, "common": common_meta, "run": run_meta}
     metadata_file = unint_file.replace(".txt", "_metadata.json")

@@ -303,6 +303,11 @@ def _code_provenance(raw: dict, input_path: str, python_exec: str):
     """(record, resolved config) for this invocation; exits if [basics] require_clean_code is set and unmet."""
     config = _resolved_config(raw, input_path, python_exec)
     record = provenance_record(_SCRIPT_DIR, config)
+    # truth_model_version in [resonance] is a recorded label of the truth
+    # preset, never a switch: every key it stands for is explicit in the config.
+    resonance_cfg = raw.get("resonance", {}) or {}
+    record["truth_model_version"] = resonance_cfg.get("truth_model_version")
+    record["third_channel"] = str(resonance_cfg.get("third_channel", "none")).strip().lower()
     if _bool(raw.get("basics", {}).get("require_clean_code"), False) and (
             record["commit"] == "unknown" or record["dirty"] is not False):
         sys.exit(f"[basics] require_clean_code = true, but the code in {_SCRIPT_DIR} is "
@@ -396,6 +401,27 @@ def compute_gamma(rxn, mean_i: float, mean_o: float):
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 1 — [resonance]
 # ─────────────────────────────────────────────────────────────────────────────
+def _third_channel_args(resonance: dict, mean_o) -> list:
+    """
+    build_ratesmc_input.py arguments of the third decay channel (RatesMC G3).
+
+    third_channel = none (default) adds nothing. Otherwise the particle
+    third channel's mean theta^2 is g3_theta2_mean, by default mean_o (the
+    exit channel's convention); g3_unitarity_limit defaults to
+    unitarity_limit and g3_lump_gamma to true.
+    """
+    choice = str(resonance.get('third_channel', 'none')).strip().lower()
+    if choice == 'none':
+        return []
+    args = ["--third-channel", choice,
+            "--g3-theta2-mean", str(resonance.get('g3_theta2_mean', mean_o))]
+    if 'g3_unitarity_limit' in resonance:
+        args.extend(["--g3-unitarity-limit", resonance['g3_unitarity_limit']])
+    if not _bool(resonance.get('g3_lump_gamma'), True):
+        args.append("--no-g3-lump-gamma")
+    return args
+
+
 def step1_build_ratesmc(basics: dict, resonance: dict,
                         run_idx: int = None) -> None:
     """
@@ -536,6 +562,7 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                 cmd.append("--no-sample-J")
             if not _bool(resonance.get('auto_l1'), True):
                 cmd.append("--no-auto-l1")
+            cmd.extend(_third_channel_args(resonance, mean_o))
 
             print(f"[resonance] RUN_{j} ...", flush=True)
             result = subprocess.run(cmd)
@@ -703,19 +730,63 @@ def _ratesmc_run_seed(mode: str, base, j: int):
     return seed, f"{mode}: {origin} {base} + run {j} (mod 2**32)"
 
 
-def _ratesmc_environment(seed):
+def _ratesmc_environment(seed, ch3_particle=None):
     """Environment for one RatesMC run: RATESMC_SEED set for a seeded run, removed otherwise.
 
     A seeded run also drops GSL_RNG_TYPE and GSL_RNG_SEED so that the
-    caller's environment cannot change the generator.
+    caller's environment cannot change the generator. RATESMC_CH3_PARTICLE
+    ("Z3 M3 S3_keV", patches/ratesmc_ch3.patch) is set to `ch3_particle`
+    for a particle third channel and removed otherwise, never inherited.
     """
     env = dict(os.environ)
     env.pop('RATESMC_SEED', None)
+    env.pop('RATESMC_CH3_PARTICLE', None)
     if seed is not None:
         env.pop('GSL_RNG_TYPE', None)
         env.pop('GSL_RNG_SEED', None)
         env['RATESMC_SEED'] = str(seed)
+    if ch3_particle:
+        env['RATESMC_CH3_PARTICLE'] = str(ch3_particle)
     return env
+
+
+# A RatesMC built with patches/ratesmc_ch3.patch writes this line into the
+# header of RatesMC.out when RATESMC_CH3_PARTICLE makes channel 3 a particle;
+# an unpatched build ignores the variable and would treat G3 as gamma rays.
+_RATESMC_CH3_LINE = re.compile(
+    r"^Channel 3 particle: Z=(\d+) M=(\S+) u S=(\S+) keV \(RATESMC_CH3_PARTICLE\)\s*$")
+
+
+def _ratesmc_ch3_particle(run_dir: Path, reaction: str):
+    """RATESMC_CH3_PARTICLE value from the run's <reaction>.ch3.json, or None."""
+    path = run_dir / f"{reaction}.ch3.json"
+    if not path.is_file():
+        return None
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    return data.get("ratesmc_env") if data.get("mode") == "ratesmc_ch3_particle" else None
+
+
+def _ratesmc_header_ch3(path: Path):
+    """(Z, M, S_keV) that a patched RatesMC wrote into the RatesMC.out header, or None."""
+    try:
+        with open(path, errors="replace") as fh:
+            for _, line in zip(range(8), fh):
+                match = _RATESMC_CH3_LINE.match(line)
+                if match:
+                    return int(match.group(1)), float(match.group(2)), float(match.group(3))
+    except OSError:
+        return None
+    return None
+
+
+def _ch3_applied(expected: str, header) -> bool:
+    """Whether the RatesMC.out header's channel-3 particle is the one requested."""
+    if header is None:
+        return False
+    Z, M, S = expected.split()
+    return (header[0] == int(Z) and abs(header[1] - float(M)) <= 1e-6
+            and abs(header[2] - float(S)) <= 1e-3)
 
 
 def _ratesmc_header_seed(path: Path):
@@ -783,6 +854,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
 
     failed_runs = []
     unseeded_runs = []
+    ch3_rejected_runs = []
     n_skipped = 0
     for j in run_range:
         run_dir = Path(output_dir) / reaction / f"RUN_{j}"
@@ -800,6 +872,9 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
 
         seed, seed_source = _ratesmc_run_seed(seed_mode, seed_base, j)
         seed_info = {"seed": seed, "seed_source": seed_source}
+        ch3_particle = _ratesmc_ch3_particle(run_dir, reaction)
+        if ch3_particle:
+            seed_info["ch3_particle"] = ch3_particle
         print(f"[ratesmc] RUN_{j} (seed {seed if seed is not None else 'none'}) ...", flush=True)
         rates_out = run_dir / "RatesMC.out"
         if rates_out.exists():
@@ -832,7 +907,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                 result = subprocess.run(
                     [str(ratesmc_bin)],
                     cwd=scratch, stdout=log, stderr=subprocess.STDOUT,
-                    env=_ratesmc_environment(seed),
+                    env=_ratesmc_environment(seed, ch3_particle),
                 )
             keep = ["RatesMC.out", "RatesMC.full", "RatesMC.latex", "RatesMC.samp"]
             keep += [f for f, o in [('RatesMC.integ', 'keep_integrand'),
@@ -854,6 +929,21 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                               {"status": "no valid rates produced", "returncode": result.returncode,
                                "log": str(stdout_path), **seed_info})
             continue
+        # A particle third channel needs patches/ratesmc_ch3.patch: an
+        # unpatched RatesMC ignores RATESMC_CH3_PARTICLE and treats G3 as
+        # gamma rays, so a table without the patched banner is rejected.
+        if ch3_particle:
+            seed_info["ch3_applied"] = _ch3_applied(ch3_particle, _ratesmc_header_ch3(rates_out))
+            if not seed_info["ch3_applied"]:
+                print(f"[ratesmc] ERROR: {ratesmc_bin} did not apply RATESMC_CH3_PARTICLE="
+                      f"{ch3_particle!r} for RUN_{j} (no matching 'Channel 3 particle' line in "
+                      "RatesMC.out); build RatesMC with patches/ratesmc_ch3.patch.", flush=True)
+                ch3_rejected_runs.append(j)
+                _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
+                                  {"status": "RatesMC ignored RATESMC_CH3_PARTICLE",
+                                   "returncode": result.returncode,
+                                   "log": str(stdout_path), **seed_info})
+                continue
         # A patched RatesMC writes the seed it used into the output header;
         # an unpatched one ignores RATESMC_SEED and writes the date instead.
         seed_info["seed_applied"] = seed is not None and _ratesmc_header_seed(rates_out) == seed
@@ -887,6 +977,9 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
     if unseeded_runs:
         raise RuntimeError(f"RatesMC ignored ratesmc_seed for run(s) {unseeded_runs}: "
                            f"{ratesmc_bin} lacks patches/ratesmc_seed.patch")
+    if ch3_rejected_runs:
+        raise RuntimeError(f"RatesMC ignored RATESMC_CH3_PARTICLE for run(s) {ch3_rejected_runs}: "
+                           f"{ratesmc_bin} lacks patches/ratesmc_ch3.patch")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -914,6 +1007,7 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
     unint_dir      = integration.get('unint_output_dir',
                                      str(Path(int_output_dir).parent))
     dE_lst        = [x.strip() for x in dE.split(',')]
+    also_channel3 = _bool(integration.get('also_channel3'), False)
 
     stem = file_stem(reaction)
 
@@ -930,6 +1024,11 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
             Path(int_output_dir) / f"{stem}_integrated_xs_dE_{dE}{tag_suffix}.csv"
             for dE in dE_lst
         ]
+        if also_channel3:
+            int_files += [
+                Path(int_output_dir) / f"{stem}_integrated_xs_ch3_dE_{dE}{tag_suffix}.csv"
+                for dE in dE_lst
+            ]
         # A file that exists but is empty or unreadable (a run killed while
         # writing it) counts as missing and is regenerated.
         unint_ok  = table_is_complete(unint)
@@ -954,6 +1053,8 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
                 cmd.append("--skip-unintegrated")
             if all(int_ok):
                 cmd.append("--skip-integrated")
+            if also_channel3:
+                cmd.append("--also-channel3")
 
             print(f"[integration] run {j}/{runs-1} ...", flush=True)
             result = subprocess.run(cmd)

@@ -1,0 +1,388 @@
+RatesMC: a particle third channel from RATESMC_CH3_PARTICLE
+
+Against rlongland/RatesMC commit 3649f24 ("Output f.u.=0 when rate=0") with
+patches/ratesmc_seed.patch applied first. RatesMC has three channels:
+entrance, exit and, with "Gamma-ray channel number" 3, gamma rays in the G3
+column. With RATESMC_CH3_PARTICLE = "Z3 M3 S3" (charge, mass in u, and
+separation energy in keV of a particle from the compound nucleus) the G3
+column is that particle instead: its width scales with its own Coulomb
+penetration factor P_L3(E + S_entrance - S3), with the residual M0 + M1 - M3,
+Z0 + Z1 - Z3 and channel radius R0 (M3^1/3 + (M0 + M1 - M3)^1/3), to the
+residual's ground state (channel 3 has no Exf). This lets a reaction such as
+23Na(a,p) carry neutron competition, which upstream would scale with the
+exit particle's (proton) penetrabilities or as gamma rays. RatesMC prints
+"Channel 3 particle: Z=.. M=.. u S=.. keV (RATESMC_CH3_PARTICLE)" and writes
+that line after line 2 of RatesMC.out, so a caller can check that the
+variable was applied (an unpatched build ignores it). Unset or empty:
+unchanged behaviour, outputs bit-identical to the seeded build. Stops with an
+error for a malformed value, a Gamma-ray channel number other than 3, a G3
+width below the third-channel threshold, or interfering resonances (the
+interference code is not patched).
+
+Build (see docs/configuration.md, [ratesmc] "Particle third channel"):
+  git clone https://github.com/rlongland/RatesMC && cd RatesMC
+  git checkout 3649f24
+  git apply /path/to/TESSERACT/patches/ratesmc_seed.patch
+  git apply /path/to/TESSERACT/patches/ratesmc_ch3.patch
+  mkdir build && cd build && cmake .. && make
+
+diff --git a/include/Reaction.h b/include/Reaction.h
+index 903beb0..12212cd 100644
+--- a/include/Reaction.h
++++ b/include/Reaction.h
+@@ -27,6 +27,7 @@
+ #include "Resonance.h"
+ #include <array>
+ #include <iostream>
++#include <string>
+ #include <vector>
+ 
+ class Reaction {
+@@ -110,6 +111,14 @@ public:
+   double M0, M1, M2, J0, J1, J2, Q, dQ, Qexit, dQexit, R0;
+   int Z0, Z1, Z2;
+ 
++  // RATESMC_CH3_PARTICLE (patches/ratesmc_ch3.patch): channel 3 is a
++  // particle of charge Z3, mass M3 (u) and separation energy Qexit3 (MeV)
++  // instead of gamma rays. Off unless the variable is set.
++  bool Ch3Particle = false;
++  int Z3 = 0;
++  double M3 = 0.0, Qexit3 = 0.0;
++  std::string Ch3Banner;
++
+   double smallestdE, EofSmallestdE;
+   double smallestdwg, EofSmallestdwg;
+   double smallestdG[3], EofSmallestdG[3];
+diff --git a/include/Resonance.h b/include/Resonance.h
+index a758ca2..cce308a 100644
+--- a/include/Resonance.h
++++ b/include/Resonance.h
+@@ -92,6 +92,10 @@ public:
+ 
+   double getSFactor(double E, int samp);
+ 
++  // Penetration factor of the particle third channel (RATESMC_CH3_PARTICLE)
++  // at CM energy E with channel radius `radius`; 0 when it is closed.
++  double Ch3Pen(double E, double radius);
++
+   // Rate for a single narrow resonance
+   double singleNarrow(double wg, double E, double T);
+   // Function to integrate a broad resonance
+@@ -127,6 +131,7 @@ private:
+   double Frac;
+ 
+   double R, R_exit, mue;
++  double R_exit3 = 0.0; // channel radius of a particle third channel
+ 
+   //  bool bwg_known;
+   // bool bUseInrate;
+diff --git a/src/Reaction.cpp b/src/Reaction.cpp
+index a87fcff..15009c5 100644
+--- a/src/Reaction.cpp
++++ b/src/Reaction.cpp
+@@ -105,6 +105,14 @@ void Reaction::addResonance(
+ 
+ void Reaction::addInterference(int i, int IntfSign) {
+ 
++  // The interference code treats channel 3 as gamma rays or the exit
++  // particle only.
++  if (Ch3Particle) {
++    std::cout << "ERROR: RATESMC_CH3_PARTICLE cannot be combined with "
++                 "interfering resonances\n";
++    exit(EXIT_FAILURE);
++  }
++
+   // Make an interfering pair
+   Interference Intf(*this, i, IntfSign);
+ 
+@@ -150,6 +158,8 @@ void Reaction::printReaction() {
+   std::cout << "   S_exit     = " << Qexit << "\n";
+   std::cout << "   The gamma ray channel is channel " << Gamma_index + 1
+             << "\n";
++  if (Ch3Particle)
++    std::cout << "   " << Ch3Banner << "\n";
+   std::cout << "--------------------------------------------------" << "\n";
+ 
+   std::cout << " Direct Capture part     \n";
+@@ -192,6 +202,8 @@ void Reaction::writeReaction() {
+   logfile << "   S_entrance = " << Q << " MeV \n";
+   logfile << "   S_exit     = " << Qexit << " MeV \n";
+   logfile << "   The gamma ray channel is channel " << Gamma_index + 1 << "\n";
++  if (Ch3Particle)
++    logfile << "   " << Ch3Banner << "\n";
+   logfile << "--------------------------------------------------" << "\n";
+ 
+   logfile << " Direct Capture part     \n";
+diff --git a/src/Resonance.cpp b/src/Resonance.cpp
+index a7e90f8..e227134 100644
+--- a/src/Resonance.cpp
++++ b/src/Resonance.cpp
+@@ -129,6 +129,9 @@ void Resonance::makeSamples(std::vector<std::vector<double>> Ref_sample,
+   // std::cout << "mue = " << mue << "\n";
+   R = Reac.R0 * (pow(M0, (1. / 3.)) + pow(M1, (1. / 3.)));
+   R_exit = Reac.R0 * (pow((M0 + M1 - M2), (1. / 3.)) + pow(M2, (1. / 3.)));
++  if (Reac.Ch3Particle)
++    R_exit3 = Reac.R0 * (pow((M0 + M1 - Reac.M3), (1. / 3.)) +
++                         pow(Reac.M3, (1. / 3.)));
+   // std::cout << "R = " << R << "\n";
+ 
+   double meanPen, meanPex;
+@@ -241,6 +244,14 @@ void Resonance::makeSamples(std::vector<std::vector<double>> Ref_sample,
+       }
+       //      std::cout << "NChannels = " << NChannels << " " << channel <<
+       //      "\n";
++      // A particle third channel must be open at the resonance energy
++      if (channel == 2 && Reac.Ch3Particle &&
++          !(E_cm + Reac.Q - Reac.Qexit3 > 0.0)) {
++        std::cout << "ERROR: Resonance " << index << " at " << E_cm
++                  << " keV has a third-channel width below the "
++                     "RATESMC_CH3_PARTICLE threshold\n";
++        std::exit(EXIT_FAILURE);
++      }
+ 
+       // First if this width is a normal, known width
+       if (!(isUpperLimit && isZero(dG[channel]))) {
+@@ -280,7 +291,8 @@ void Resonance::makeSamples(std::vector<std::vector<double>> Ref_sample,
+         double A; // constants
+ 
+         // Is this the Gamma channel?
+-        if (channel == Reac.getGamma_index()) {
++        if (channel == Reac.getGamma_index() &&
++            !(channel == 2 && Reac.Ch3Particle)) {
+           std::cout << "Res " << index << " at E_cm = " << E_cm << " keV:\n"
+                     << "      Channel " << channel << " is Gamma_gamma\n";
+           A = (8.0 * M_PI * (L[channel] + 1) /
+@@ -325,6 +337,8 @@ void Resonance::makeSamples(std::vector<std::vector<double>> Ref_sample,
+             } else if (channel == 1) {
+               P = PenFactor(E_cm + Reac.Q - Reac.Qexit - Exf, L[channel],
+                             M0 + M1 - M2, M2, Z0 + Z1 - Z2, Z2, R);
++            } else if (channel == 2 && Reac.Ch3Particle) {
++              P = Ch3Pen(E_cm, R);
+             } else if (channel == 2) {
+               P = PenFactor(E_cm + Reac.Q - Reac.Qexit, L[channel],
+                             M0 + M1 - M2, M2, Z0 + Z1 - Z2, Z2, R);
+@@ -373,7 +387,8 @@ void Resonance::makeSamples(std::vector<std::vector<double>> Ref_sample,
+       // Now do energy shift effect vector (keep separate for debugging)
+ 
+       // Is this the Gamma channel?
+-      if (channel == Reac.getGamma_index()) {
++      if (channel == Reac.getGamma_index() &&
++          !(channel == 2 && Reac.Ch3Particle)) {
+         if (channel == 1) {
+           for (int s = 0; s < NSamples; s++) {
+             erFrac_temp[s] =
+@@ -410,6 +425,12 @@ void Resonance::makeSamples(std::vector<std::vector<double>> Ref_sample,
+                           M0 + M1 - M2, M2, Z0 + Z1 - Z2, Z2, R) /
+                 meanPex;
+           }
++        } else if (channel == 2 && Reac.Ch3Particle) {
++          meanPex = Ch3Pen(E_cm, R);
++          for (int s = 0; s < NSamples; s++) {
++            double P3 = Ch3Pen(E_sample[s], R);
++            erFrac_temp[s] = meanPex > 0.0 ? P3 / meanPex : 0.0;
++          }
+         } else if (channel == 2) {
+           meanPex = PenFactor(E_cm + Reac.Q - Reac.Qexit, L[channel],
+                               M0 + M1 - M2, M2, Z0 + Z1 - Z2, Z2, R);
+@@ -622,7 +643,7 @@ double Resonance::NumericalRate(double T, double E, double G0, double G1,
+ 
+   double ARate = 0.0;
+ 
+-  double Pr(0.0), Pr_exit(0.0);
++  double Pr(0.0), Pr_exit(0.0), Pr_exit3(0.0);
+ 
+   ResonancePtr = this;
+ 
+@@ -701,6 +722,9 @@ double Resonance::NumericalRate(double T, double E, double G0, double G1,
+                         Z0 + Z1 - Z2, Z2, R_exit);
+     // cout << "Exit energy = " << E+Reac.Q-Reac.Qexit << endl;
+   }
++  // A particle third channel has its own penetration factor
++  if (Reac.Ch3Particle)
++    Pr_exit3 = Ch3Pen(E, R_exit3);
+ 
+   //--------------------------------------------------
+   // GSL Integration functions
+@@ -712,7 +736,7 @@ double Resonance::NumericalRate(double T, double E, double G0, double G1,
+   // double pole = E;
+ 
+   // The array that needs to be passed to the integration function
+-  double alpha[9];
++  double alpha[10];
+   alpha[0] = (int)writeIntegrand;
+   alpha[1] = Pr;
+   alpha[2] = Pr_exit;
+@@ -722,6 +746,7 @@ double Resonance::NumericalRate(double T, double E, double G0, double G1,
+   alpha[6] = G1;
+   alpha[7] = G2;
+   alpha[8] = thresh;
++  alpha[9] = Pr_exit3;
+ 
+   // double gammaT = G0 + G1 + G2;
+ 
+@@ -954,6 +979,7 @@ double Resonance::Integrand(double x, void *params) {
+   double G1 = (double)par[6];
+   double G2 = (double)par[7];
+   double thresh = (double)par[8];
++  double Pr_exit3 = Reac.Ch3Particle ? (double)par[9] : 0.0;
+ 
+   //  this->print();
+ 
+@@ -988,7 +1014,10 @@ double Resonance::Integrand(double x, void *params) {
+ 
+   for (int i = 1; i < 3; i++) {
+     if (G[i] > 0.0) {
+-      if (i == Reac.getGamma_index()) {
++      if (i == 2 && Reac.Ch3Particle) {
++        double P3 = Ch3Pen(x, R_exit3);
++        Scale[i] = (P3 > 0.0 && Pr_exit3 > 0.0) ? P3 / Pr_exit3 : 0.0;
++      } else if (i == Reac.getGamma_index()) {
+         //				std::cout << "Scale[1]: " <<
+         // Reac.Q+x-Exf << " " << Reac.Q+Er-Exf << " Er="
+         //									<<
+@@ -1083,6 +1112,7 @@ int Resonance::rhs(double x, const double y[], double dydx[], void *params) {
+   double G1 = (double)par[6];
+   double G2 = (double)par[7];
+   double thresh = (double)par[8];
++  double Pr_exit3 = Reac.Ch3Particle ? (double)par[9] : 0.0;
+ 
+   //  this->print();
+ 
+@@ -1116,7 +1146,10 @@ int Resonance::rhs(double x, const double y[], double dydx[], void *params) {
+ 
+   for (int i = 1; i < 3; i++) {
+     if (G[i] > 0.0) {
+-      if (i == Reac.getGamma_index()) {
++      if (i == 2 && Reac.Ch3Particle) {
++        double P3 = Ch3Pen(x, R_exit3);
++        Scale[i] = (P3 > 0.0 && Pr_exit3 > 0.0) ? P3 / Pr_exit3 : 0.0;
++      } else if (i == Reac.getGamma_index()) {
+         if (i == 1)
+           Scale[i] =
+               pow((Reac.Q + x - Exf) / (Reac.Q + Er - Exf), (2. * L[i] + 1.0));
+@@ -1153,6 +1186,15 @@ int Resonance::rhs(double x, const double y[], double dydx[], void *params) {
+ }
+ //}
+ 
++//----------------------------------------------------------------------
++double Resonance::Ch3Pen(double E, double radius) {
++  double E3 = E + Reac.Q - Reac.Qexit3;
++  if (!(E3 > 0.0))
++    return 0.0;
++  return PenFactor(E3, L[2], M0 + M1 - Reac.M3, Reac.M3, Z0 + Z1 - Reac.Z3,
++                   Reac.Z3, radius);
++}
++
+ //----------------------------------------------------------------------
+ double Resonance::getSFactor(double E, int samp) {
+ 
+@@ -1203,6 +1245,8 @@ double Resonance::getSFactor(double E, int samp) {
+   // std::cout << "res " << E << " Pr=" << Pr << " Pr_exit=" << Pr_exit <<
+   // std::endl;
+ 
++  double Pr_exit3 = Reac.Ch3Particle ? Ch3Pen(E_cm_samp, R_exit3) : 0.0;
++
+   // Entrance particle scale
+   if (E_cm_samp > 0.0) {
+     Scale[0] = P / Pr;
+@@ -1217,7 +1261,10 @@ double Resonance::getSFactor(double E, int samp) {
+   // Exit and spectator scales
+   for (int i = 1; i < 3; i++) {
+     if (G_samp[i] > 0.0) {
+-      if (i == Reac.getGamma_index()) {
++      if (i == 2 && Reac.Ch3Particle) {
++        double P3 = Ch3Pen(E, R_exit3);
++        Scale[i] = (P3 > 0.0 && Pr_exit3 > 0.0) ? P3 / Pr_exit3 : 0.0;
++      } else if (i == Reac.getGamma_index()) {
+         if (i == 1)
+           Scale[i] = pow((Reac.Q + E - Exf) / (Reac.Q + E_cm_samp - Exf),
+                          (2. * L[i] + 1.0));
+diff --git a/src/Utilities.cpp b/src/Utilities.cpp
+index ae0fa08..c9ef631 100644
+--- a/src/Utilities.cpp
++++ b/src/Utilities.cpp
+@@ -23,6 +23,7 @@
+ #include <algorithm> // std::sort
+ #include <cerrno>
+ #include <chrono>
++#include <cmath>
+ #include <cstdlib>
+ #include <fstream>
+ #include <iomanip>
+@@ -42,6 +43,8 @@
+ #include "AMEReader.h"
+ #include "Utilities.h"
+ 
++static void ch3ParticleFromEnvironment(Reaction *R, int gindex);
++
+ double EPS = 1.0e-5;
+ double ElectronMass = 0.0005485799; // in AMU
+ double AMU = 931.494102;            // AMU -> MeV
+@@ -1083,6 +1086,9 @@ int ReadInputFile(std::string inputfilename, Reaction *R) {
+   gindex = readInt(infile);
+   R->setGammaIndex(gindex - 1);
+ 
++  // RATESMC_CH3_PARTICLE: channel 3 is a particle instead of gamma rays
++  ch3ParticleFromEnvironment(R, gindex);
++
+   // Ignore a line
+   skipLines(infile, 1);
+ 
+@@ -1302,6 +1308,48 @@ static bool seedFromEnvironment(unsigned long int *seed) {
+   return true;
+ }
+ 
++//----------------------------------------------------------------------
++// RATESMC_CH3_PARTICLE = "Z3 M3 S3": make channel 3 (the G3 column) a
++// particle of charge Z3, mass M3 (u) and separation energy S3 (keV) from
++// the compound nucleus, with its own residual (M0 + M1 - M3) and channel
++// radius, instead of gamma rays. Needs "Gamma-ray channel number" 3. Its
++// energy is E + S_entrance - S3, to the residual's ground state (channel 3
++// has no Exf). Unset or empty: unchanged behaviour. An invalid value stops
++// RatesMC before it computes anything.
++static void ch3ParticleFromEnvironment(Reaction *R, int gindex) {
++  const char *text = std::getenv("RATESMC_CH3_PARTICLE");
++  if (text == NULL || *text == '\0')
++    return;
++  std::istringstream in(text);
++  long z3;
++  double m3, s3;
++  std::string rest;
++  if (!(in >> z3 >> m3 >> s3) || (in >> rest) || z3 < 0 ||
++      z3 > R->Z0 + R->Z1 || !(m3 > 0.0) || !(R->M0 + R->M1 - m3 > 0.0) ||
++      !std::isfinite(s3)) {
++    std::cout << "ERROR: RATESMC_CH3_PARTICLE must be 'Z3 M3 S3_keV' with "
++                 "0 <= Z3 <= Z0+Z1 and 0 < M3 < M0+M1, got '"
++              << text << "'" << std::endl;
++    exit(EXIT_FAILURE);
++  }
++  if (gindex != 3) {
++    std::cout << "ERROR: RATESMC_CH3_PARTICLE needs Gamma-ray channel number "
++                 "3, got "
++              << gindex << std::endl;
++    exit(EXIT_FAILURE);
++  }
++  R->Ch3Particle = true;
++  R->Z3 = (int)z3;
++  R->M3 = m3;
++  R->Qexit3 = s3 / 1000.0;
++  std::ostringstream banner;
++  banner << "Channel 3 particle: Z=" << R->Z3 << " M=" << std::fixed
++         << std::setprecision(6) << m3 << " u S=" << std::setprecision(3)
++         << s3 << " keV (RATESMC_CH3_PARTICLE)";
++  R->Ch3Banner = banner.str();
++  std::cout << R->Ch3Banner << std::endl;
++}
++
+ void writeOutputFileHeaders(Reaction *R) {
+ 
+   std::string hash = GIT_COMMIT_HASH;
+@@ -1320,6 +1368,8 @@ void writeOutputFileHeaders(Reaction *R) {
+   outfile << "Calculated with RatesMC " << VersionNumber
+           << " (git hash:" << hash << ") "
+           << when; // << std::endl;
++  if (R->Ch3Particle)
++    outfile << R->Ch3Banner << std::endl;
+   // outfile << "Calculated with RatesMC " << VersionNumber << " on " <<
+   // std::ctime(&now_time) << " git hash:" << hash;// <<  std::endl;
+   outfile << "Samples = " << NSamples << std::endl;

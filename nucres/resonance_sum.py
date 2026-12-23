@@ -16,6 +16,10 @@ with omega = (2J+1)/((2j_p+1)(2j_t+1)) and
              E_x = E + S_proj - S_exit - E_xf (the exit-channel energy)
 * gamma channel:
              Gamma_i(E) = Gamma_i(E_r) [(S_proj + E - E_xf)/(S_proj + E_r - E_xf)]^(2L+1)
+* particle third channel (patched RatesMC, RATESMC_CH3_PARTICLE; the
+  reaction's ch3_* fields, read from the <reaction>.ch3.json sidecar):
+             Gamma_2(E) = Gamma_2(E_r) P_l2(E_3) / P_l2(E_3,r),
+             E_3 = E + S_proj - S_3, with that particle's charge and mass
 
 Masses (in u), spins and R0 are taken from the RatesMC input exactly as
 RatesMC reads them, so the "true" cross section and the RatesMC "true" rate
@@ -30,6 +34,7 @@ wings), instead of by trapezoids on one uniform grid.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
@@ -59,6 +64,11 @@ class ReactionParams:
     S_exit_mev: float
     R0_fm: float
     gamma_channel: int  # RatesMC "Gamma-ray channel number": 2 (exit) or 3 (spectator)
+    # Particle third channel of the patched RatesMC (RATESMC_CH3_PARTICLE):
+    # channel 2 is this particle instead of gamma rays (needs gamma_channel 3).
+    ch3_Z: Optional[int] = None
+    ch3_M: Optional[float] = None
+    ch3_S_mev: Optional[float] = None
 
     @property
     def mu_u(self) -> float:
@@ -149,12 +159,22 @@ class ResonanceSum:
         self.pi_lambda2_b_mev = np.pi * HBARC_MEV_FM**2 / (2 * rx.mu_u * AMU_MEV) / 100.0
         self.M_res = rx.M_proj + rx.M_targ - rx.M_exit
         self.Z_res = rx.Z_proj + rx.Z_targ - rx.Z_exit
+        self.ch3_particle = rx.ch3_Z is not None
+        if self.ch3_particle:
+            if rx.gamma_channel != 3 or rx.ch3_M is None or rx.ch3_S_mev is None:
+                raise ValueError("A particle third channel needs ch3_Z, ch3_M, ch3_S_mev and "
+                                 "Gamma-ray channel number 3.")
+            self.M_res3 = rx.M_proj + rx.M_targ - rx.ch3_M
+            self.Z_res3 = rx.Z_proj + rx.Z_targ - rx.ch3_Z
+            self.offset3 = rx.S_proj_mev - rx.ch3_S_mev
         self._exit_offsets: Dict[int, set[float]] = {}
         for row in self.rows:
             for channel, width, angular_momentum, final_energy in (
                 (1, row.G1, row.L1, row.Exf),
                 (2, row.G2, row.L2, 0.0),
             ):
+                if channel == 2 and self.ch3_particle:
+                    continue
                 if width > 0.0 and channel != rx.gamma_channel - 1:
                     offset = rx.S_proj_mev - rx.S_exit_mev - final_energy
                     self._exit_offsets.setdefault(angular_momentum, set()).add(offset)
@@ -229,12 +249,58 @@ class ResonanceSum:
                 self._logP[key] = log_penetrability
         return self._logP[key]
 
+    def _ch3_log(self, l: int) -> Callable:
+        """log P_l of the particle third channel (its own charge and mass).
+
+        The domain covers every energy the rate and bin integrals reach from
+        just above its threshold, split at powers of ten as in `_exit_log`
+        so that the MeV region is sampled as finely as the threshold region.
+        """
+        rx = self.reaction
+        reference = [self.E_min] + [row.E_r for row in self.rows if row.G2 > 0.0]
+        lo = max(0.5 * (min(reference) + self.offset3), 1e-6)
+        hi = max(max(self.E_max * 1.5, 10.0) + self.offset3, lo * 1.01)
+        first_power = int(np.floor(np.log10(lo))) + 1
+        last_power = int(np.ceil(np.log10(hi)))
+        boundaries = [lo] + [10.0**power for power in range(first_power, last_power)] + [hi]
+        key = ("ch3", rx.ch3_Z, rx.ch3_M, l, tuple(boundaries))
+        if key not in self._logP:
+            tables = [
+                make_log_penetrability_interp(
+                    l, rx.ch3_Z, self.Z_res3, rx.ch3_M, self.M_res3,
+                    r0=rx.R0_fm, Emin_mev=lower, Emax_mev=upper, npts=self.npts,
+                )
+                for lower, upper in zip(boundaries[:-1], boundaries[1:])
+            ]
+
+            def log_penetrability(energy):
+                energies = np.asarray(energy, dtype=float)
+                result = np.full_like(energies, -np.inf)
+                for index, table in enumerate(tables):
+                    lower = 0.0 if index == 0 else boundaries[index]
+                    upper = np.inf if index == len(tables) - 1 else boundaries[index + 1]
+                    mask = (energies > lower) & (energies < upper)
+                    if np.any(mask):
+                        result[mask] = table(energies[mask])
+                return result
+
+            self._logP[key] = log_penetrability
+        return self._logP[key]
+
     def _log_scaled(self, channel: int, G: float, L: int, Exf: float, E, E_r) -> np.ndarray:
-        """Log width of RatesMC channel 1 (exit) or 2 (spectator)."""
+        """Log width of RatesMC channel 1 (exit) or 2 (spectator / third channel)."""
         rx = self.reaction
         E = np.asarray(E, dtype=float)
         if G <= 0.0:
             return np.full_like(E, -np.inf)
+        if channel == 2 and self.ch3_particle:
+            if E_r + self.offset3 <= 0.0:
+                raise ValueError("Nonzero third-channel width referenced at a closed channel energy.")
+            logP = self._ch3_log(L)
+            E3 = E + self.offset3
+            with np.errstate(divide="ignore"):
+                return np.where(E3 > 0.0, np.log(G) + logP(E3) - float(logP(E_r + self.offset3)),
+                                -np.inf)
         exf = Exf if channel == 1 else 0.0
         if channel == rx.gamma_channel - 1:
             num = rx.S_proj_mev + E - exf
@@ -251,8 +317,14 @@ class ResonanceSum:
         return np.log(G) + logP(Ex) - float(logP(E_r + offset))
 
     # -- cross section ------------------------------------------------------
-    def sigma_one(self, row: ResonanceRow, E) -> np.ndarray:
-        """Cross section of one resonance, in barns, at CM energies E (MeV)."""
+    def sigma_one(self, row: ResonanceRow, E, channel: int = 1) -> np.ndarray:
+        """Cross section of one resonance, in barns, at CM energies E (MeV).
+
+        `channel` 1 (default) is the reaction itself, entrance -> exit
+        (RatesMC's G1 -> G2); 2 is entrance -> third channel (G1 -> G3).
+        """
+        if channel not in (1, 2):
+            raise ValueError("channel must be 1 (exit) or 2 (third channel)")
         E = np.asarray(E, dtype=float)
         out = np.zeros_like(E)
         positive = E > 0.0
@@ -273,16 +345,20 @@ class ResonanceSum:
             # ratios may exceed float64 even when their BW ratio is finite.
             out[positive] = np.exp(
                 np.log(omega * self.pi_lambda2_b_mev) - np.log(energies)
-                + logG0 + logG1 - log_den
+                + logG0 + (logG1 if channel == 1 else logG2) - log_den
             )
         return out
 
     def sigma(self, E) -> np.ndarray:
         """Total cross section in barns at CM energies E (MeV)."""
+        return self.sigma_channel(1, E)
+
+    def sigma_channel(self, k: int, E) -> np.ndarray:
+        """Cross section entrance -> channel k (1 exit, 2 third channel), barns, at E (MeV)."""
         E = np.asarray(E, dtype=float)
         total = np.zeros_like(E)
         for row in self.rows:
-            total += self.sigma_one(row, E)
+            total += self.sigma_one(row, E, channel=k)
         return total
 
     # -- integrals ----------------------------------------------------------
@@ -298,7 +374,7 @@ class ResonanceSum:
         return np.unique(grid)
 
     def bin_integrals_per_resonance(
-        self, edges: Sequence[float], n_base: int = 4000, n_peak: int = 400
+        self, edges: Sequence[float], n_base: int = 4000, n_peak: int = 400, channel: int = 1
     ) -> np.ndarray:
         """
         Integral of each resonance's sigma over each bin, in b MeV.
@@ -314,27 +390,28 @@ class ResonanceSum:
         out = np.zeros((len(self.rows), len(edges) - 1))
         for i, row in enumerate(self.rows):
             grid = self._grid(row, edges, n_base, n_peak)
-            s = self.sigma_one(row, grid)
+            s = self.sigma_one(row, grid, channel=channel)
             cum = np.concatenate([[0.0], np.cumsum(0.5 * (s[1:] + s[:-1]) * np.diff(grid))])
             out[i] = np.diff(np.interp(edges, grid, cum))
         return out
 
     def bin_integrals(
-        self, edges: Sequence[float], n_base: int = 4000, n_peak: int = 400
+        self, edges: Sequence[float], n_base: int = 4000, n_peak: int = 400, channel: int = 1
     ) -> np.ndarray:
         """
         Integral of sigma over each bin [edges[i], edges[i+1]], in b MeV.
 
-        The sum over resonances of bin_integrals_per_resonance().
+        The sum over resonances of bin_integrals_per_resonance(); `channel`
+        as in sigma_one.
         """
         edges = np.asarray(edges, dtype=float)
         if not self.rows:
             return np.zeros(len(edges) - 1)
-        return self.bin_integrals_per_resonance(edges, n_base, n_peak).sum(axis=0)
+        return self.bin_integrals_per_resonance(edges, n_base, n_peak, channel).sum(axis=0)
 
 
     def rate(self, T9, E_lo: float = 1e-3, E_hi: float = 10.0,
-             n_base: int = 4000, n_peak: int = 400) -> np.ndarray:
+             n_base: int = 4000, n_peak: int = 400, channel: int = 1) -> np.ndarray:
         """
         N_A <sigma v> in cm^3 mol^-1 s^-1 implied by this cross section,
 
@@ -348,7 +425,7 @@ class ResonanceSum:
         out = np.zeros_like(T9)
         for row in self.rows:
             grid = self._grid(row, edges, n_base, n_peak)
-            s = self.sigma_one(row, grid) * grid
+            s = self.sigma_one(row, grid, channel=channel) * grid
             for k, t in enumerate(T9):
                 f = s * np.exp(-11.605 * grid / t)
                 out[k] += np.sum(0.5 * (f[1:] + f[:-1]) * np.diff(grid))
@@ -370,3 +447,30 @@ def rows_from_dataframe(df) -> list:
                      Exf=float(col("Exf")[i]) * 1e-3)
         for i in range(len(df))
     ]
+
+
+def channel3_sidecar_path(infile) -> Path:
+    """<reaction>.ch3.json beside a RatesMC input <reaction>.in."""
+    infile = Path(infile)
+    return infile.with_name(infile.stem + ".ch3.json")
+
+
+def apply_channel3_sidecar(reaction: ReactionParams, infile) -> ReactionParams:
+    """
+    The reaction header with the particle third channel of the sidecar
+    written by build_ratesmc_input.py --third-channel, when it says the
+    patched RatesMC runs it (mode "ratesmc_ch3_particle"); otherwise (no
+    sidecar, gamma or native spectator third channel, which RatesMC reads
+    from the header) the header unchanged.
+    """
+    import json
+    from dataclasses import replace
+
+    path = channel3_sidecar_path(infile)
+    if not path.is_file():
+        return reaction
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("mode") != "ratesmc_ch3_particle":
+        return reaction
+    Z, M, S_keV = data["ratesmc_env"].split()
+    return replace(reaction, ch3_Z=int(Z), ch3_M=float(M), ch3_S_mev=float(S_keV) * 1e-3)

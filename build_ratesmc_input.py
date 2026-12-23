@@ -130,6 +130,25 @@ def _override_random_samples(lines: List[str], n_samples: int) -> None:
     raise ValueError("Could not find the 'Number of random samples' line in template.")
 
 
+def _override_header_values(lines: List[str], overrides: dict) -> None:
+    """Replace the value of each reaction-header line whose comment starts with a key of `overrides`."""
+    header_end = next((i for i, ln in enumerate(lines)
+                       if ln.strip().lower().startswith("resonant contribution")), len(lines))
+    missing = set(overrides)
+    for idx in range(header_end):
+        line = lines[idx]
+        if "!" not in line:
+            continue
+        comment = line.split("!", 1)[1].strip()
+        for key, value in overrides.items():
+            if comment.lower().startswith(key.lower()) and key in missing:
+                lines[idx] = f"{value} !{line.split('!', 1)[1]}"
+                missing.discard(key)
+                break
+    if missing:
+        raise ValueError(f"Template header has no line for {sorted(missing)}.")
+
+
 def inject_rows(
     template: Path,
     out_path: Path,
@@ -137,16 +156,21 @@ def inject_rows(
     header_line: Optional[str] = None,
     n_random_samples: Optional[int] = None,
     clear_upper_limits: bool = True,
+    header_overrides: Optional[dict] = None,
 ) -> None:
     """
     Replace the resonant contribution rows in the template with the provided rows and write to out_path.
 
     With `clear_upper_limits` (default), the template's upper-limit resonances
     are removed as well, so the output contains only the supplied resonances.
+    `header_overrides` maps a header comment (e.g. "Zexitparticle") to the
+    value written in front of it instead of the template's.
     """
     text = template.read_text(encoding="utf-8").splitlines()
     if n_random_samples is not None:
         _override_random_samples(text, n_random_samples)
+    if header_overrides:
+        _override_header_values(text, header_overrides)
     if clear_upper_limits:
         n_removed = _clear_upper_limits(text)
         if n_removed:
@@ -498,29 +522,54 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
     level files) and the level-density continuum of the final nucleus (HFB
     or TALYS, per --level-density-source).
     """
-    import numpy as np
     from extract_resonance_data import load_reaction_params
+
+    kind = exit_settings.get("exit_kind")
+    if kind is None:
+        raise ValueError("--exit-width-model summed needs a particle or gamma exit channel.")
+    rx = load_reaction_params(template_path)
+    if kind == "particle":
+        _, _, residual = _parse_reaction_channels(metadata.reaction)
+        final_Z, final_A = residual
+        ejectile = dict(Z=rx.Z_exit, M=rx.M_exit, spin=exit_settings["ejectile_spin"],
+                        parity=exit_settings["ejectile_parity"])
+        return _summed_width_model("particle", final_Z, final_A, rx.S_exit_mev, args, rx,
+                                   ejectile=ejectile, gamma2_mean_eV=float(args.Gamma_o_mean_eV),
+                                   label="Summed exit widths")
+    final_Z, final_A = compound
+    return _summed_width_model("gamma", final_Z, final_A, rx.S_exit_mev, args, rx,
+                               label="Summed exit widths")
+
+
+def _summed_width_model(kind: str, final_Z: int, final_A: int, S_exit_mev: float, args, rx, *,
+                        ejectile: Optional[dict] = None, gamma2_mean_eV: Optional[float] = None,
+                        excited_only: bool = False, label: str = "Summed exit widths"):
+    """
+    FinalStateModel of one decay channel: discrete levels of the final
+    nucleus up to the complete part of its scheme, then its level-density
+    continuum (--level-density-source) up to the largest decay energy.
+
+    kind "particle": `ejectile` gives Z, M (u), spin and parity of the
+    emitted particle, `S_exit_mev` its separation energy from the compound
+    nucleus and `gamma2_mean_eV` the mean reduced width per final state; the
+    residual is compound minus ejectile with the template's masses, as
+    RatesMC computes it. kind "gamma": the final nucleus is the compound
+    nucleus, whose level density also gives D. `excited_only` drops the
+    ground state (inelastic scattering of the projectile, whose ground-state
+    exit is the entrance channel).
+    """
     from nucres.final_states import (
         FinalStateModel, default_levels_dir, discrete_final_states, hfb_continuum,
         residual_cor_path,
     )
     from nucres.hfb_adapter import load_level_density_record
 
-    kind = exit_settings.get("exit_kind")
-    if kind is None:
-        raise ValueError("--exit-width-model summed needs a particle or gamma exit channel.")
     levels_dir = getattr(args, "levels_dir", None) or default_levels_dir()
     if levels_dir is None:
         raise ValueError(
             "--exit-width-model summed needs discrete levels: give --levels-dir "
             "(TALYS structure/levels/final), set TALYS_LEVELS, or put talys on PATH."
         )
-    rx = load_reaction_params(template_path)
-    if kind == "particle":
-        _, _, residual = _parse_reaction_channels(metadata.reaction)
-        final_Z, final_A = residual
-    else:
-        final_Z, final_A = compound
     source = getattr(args, "level_density_source", "hfb")
     record, ld_info = load_level_density_record(
         final_Z, final_A, source=source, data_root=args.data_root,
@@ -540,31 +589,34 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
         cor = residual_cor_path(args.data_root, final_Z)
     levels, E_cut = discrete_final_states(str(levels_dir), final_Z, final_A,
                                           str(cor) if cor else None)
+    if excited_only:
+        levels = tuple(lv for lv in levels if lv.E > 0.0)
     E_r_max = float(args.E_max_mev)
     if kind == "particle":
-        U_max = E_r_max + rx.S_proj_mev - rx.S_exit_mev
+        U_max = E_r_max + rx.S_proj_mev - S_exit_mev
     else:
         U_max = E_r_max + rx.S_proj_mev
     continuum = hfb_continuum(record, final_A, E_cut, U_max, float(getattr(args, "continuum_dU", 0.1)))
 
     common = dict(kind=kind, final_Z=final_Z, final_A=final_A, levels=levels,
-                  continuum=continuum, S_proj=rx.S_proj_mev, S_exit=rx.S_exit_mev)
+                  continuum=continuum, S_proj=rx.S_proj_mev, S_exit=S_exit_mev)
     if kind == "particle":
-        M_res = rx.M_proj + rx.M_targ - rx.M_exit
-        Z_res = rx.Z_proj + rx.Z_targ - rx.Z_exit
+        M_ej, Z_ej = ejectile["M"], ejectile["Z"]
+        M_res = rx.M_proj + rx.M_targ - M_ej
+        Z_res = rx.Z_proj + rx.Z_targ - Z_ej
         cache = {}
 
         def pen(l):
             if l not in cache:
                 cache[l] = make_penetrability_interp(
-                    l, rx.Z_exit, Z_res, rx.M_exit, M_res, r0=rx.R0_fm,
+                    l, Z_ej, Z_res, M_ej, M_res, r0=rx.R0_fm,
                     Emin_mev=5e-3, Emax_mev=max(U_max + E_cut, 1.0) + 1.0, npts=400)
             return cache[l]
 
         model = FinalStateModel(
-            **common, ejectile_spin=exit_settings["ejectile_spin"],
-            ejectile_parity=exit_settings["ejectile_parity"], pen=pen,
-            gamma2_mean_eV=float(args.Gamma_o_mean_eV))
+            **common, ejectile_spin=ejectile["spin"],
+            ejectile_parity=ejectile["parity"], pen=pen,
+            gamma2_mean_eV=float(gamma2_mean_eV))
     else:
         model = FinalStateModel(**common, compound_record=record, compound_A=final_A)
     model.level_density_info = {
@@ -572,11 +624,290 @@ def _final_state_model(metadata: TemplateMetadata, args, exit_settings: dict,
         "table": ld_info["tab_path"], "cor_path": cor,
         "corrections_applied": ld_info["corrections_applied"],
     }
-    print(f"Summed exit widths: {len(levels)} discrete levels of Z={final_Z} A={final_A} "
+    print(f"{label}: {len(levels)} discrete levels of Z={final_Z} A={final_A} "
           f"up to {E_cut:.3f} MeV, {ld_info['source']} continuum ({ld_info['tab_path']}) above "
           f"({continuum.U.size} bins of {getattr(args, 'continuum_dU', 0.1)} MeV).")
     return model
 
+
+# Third decay channel (RatesMC G3). Its widths come from a separate RNG
+# stream, [seed, _CH3_STREAM_SALT], drawn after the ladder, the entrance and
+# the summed exit widths, so those are identical with and without it.
+_CH3_STREAM_SALT = 4177
+_THIRD_CHANNEL_CHOICES = ("none", "auto", "gamma", "p", "n", "a")
+_CH3_PARTICLES = {"n": (0, 1), "p": (1, 1), "a": (2, 4)}
+_AMU_KEV = 931494.10242
+
+
+def _particle_symbol(Z: Optional[int], A: Optional[int]) -> Optional[str]:
+    """'n', 'p' or 'a' for a neutron, proton or alpha (Z, A); else None."""
+    for sym, za in _CH3_PARTICLES.items():
+        if (Z, A) == za:
+            return sym
+    return None
+
+
+def _third_channel_settings(metadata: TemplateMetadata, args, rx, exit_settings: dict,
+                            compound: Tuple[int, int]) -> dict:
+    """
+    What the third channel (RatesMC G3) is, and how RatesMC is told.
+
+    --third-channel none (default): no third channel; the output is unchanged.
+    gamma: gamma decay of the compound nucleus (particle exits only).
+    p, n, a: that particle, summed over the final states of its residual;
+      the projectile itself means inelastic scattering to excited states of
+      the target. auto: among the competing particles (n, p or a, other than
+      the projectile and the ejectile) whose threshold lies in the lower half
+      of [--E-min-mev, --E-max-mev], so that they are open over most of the
+      window, the one with the largest s-wave penetrability at --E-max-mev;
+      with none, gamma for a particle exit and no third channel for a gamma
+      exit. (A particle opening only near E_max would take the lumped gamma
+      width with it below its threshold, e.g. neutrons at 9.1-9.9 MeV in
+      22Mg, 26Si and 38Ca + alpha.)
+
+    RatesMC modes: a gamma third channel of a particle exit is native
+    (template "Gamma-ray channel number" 3); a particle third channel of a
+    gamma exit is native as the template's spectator particle (channel
+    number 2; the header's exit-particle lines are rewritten when they name
+    another particle); a particle third channel of a particle exit needs the
+    patched RatesMC (patches/ratesmc_ch3.patch), told through
+    RATESMC_CH3_PARTICLE = "Z3 M3 S3_keV" (written to the sidecar). There,
+    the gamma width is lumped into G3 (--g3-lump-gamma) with the particle's
+    energy dependence, since RatesMC has three channels only.
+
+    Separation energies and masses of a third-channel particle are AME2020
+    values (masses in u, residual = compound - particle with the template's
+    masses, as RatesMC computes it), except for a native spectator already
+    named in the template header, whose header values RatesMC reads and the
+    widths therefore use too. Inelastic scattering carries the energy of its
+    first excited state: S3 = S_proj + E_x,1.
+    """
+    choice = str(getattr(args, "third_channel", "none") or "none").strip().lower()
+    if choice not in _THIRD_CHANNEL_CHOICES:
+        raise ValueError(f"--third-channel must be one of {', '.join(_THIRD_CHANNEL_CHOICES)}; "
+                         f"got {choice!r}.")
+    if choice == "none":
+        return {"requested": "none", "kind": None, "mode": "none"}
+    if getattr(args, "exit_width_model", "ground-state") != "summed":
+        raise ValueError("--third-channel needs --exit-width-model summed.")
+    exit_kind = exit_settings.get("exit_kind")
+    if exit_kind not in ("particle", "gamma"):
+        raise ValueError("--third-channel needs a particle or gamma exit channel.")
+    projectile, ejectile, _ = _parse_reaction_channels(metadata.reaction)
+    proj_sym = _particle_symbol(*projectile)
+    exit_sym = _particle_symbol(*ejectile) if exit_kind == "particle" else "g"
+    Zc, Ac = compound
+    ame = load_ame()
+    S_proj_keV = rx.S_proj_mev * 1e3
+
+    def particle(sym: str) -> dict:
+        Z3, A3 = _CH3_PARTICLES[sym]
+        Z_res, A_res = Zc - Z3, Ac - A3
+        inelastic = sym == proj_sym
+        Ex1 = 0.0
+        if inelastic:
+            from nucres.final_states import default_levels_dir, read_levels
+            levels_dir = getattr(args, "levels_dir", None) or default_levels_dir()
+            if levels_dir is None:
+                raise ValueError("--third-channel with inelastic scattering needs --levels-dir.")
+            excited = [lv.E for lv in read_levels(str(levels_dir), Z_res, A_res) if lv.E > 0.0]
+            if not excited:
+                raise ValueError(f"No excited level of Z={Z_res} A={A_res} for inelastic scattering.")
+            Ex1 = min(excited)
+            S3 = S_proj_keV + Ex1 * 1e3
+            S_width = rx.S_proj_mev
+        else:
+            S3 = projectile_separation_energy_mev(Z3, A3, Z_res, A_res, ame) * 1e3
+            S_width = None
+        spin, parity = ground_state_jpi(Z3, A3)
+        out = dict(kind="particle", particle=sym, Z3=Z3, A3=A3,
+                   M3_u=round(A3 + ame[(Z3, A3)] / _AMU_KEV, 6), S3_keV=round(S3, 3),
+                   Z_res=Z_res, A_res=A_res, spin=float(spin), parity=int(parity),
+                   inelastic=inelastic, Ex1_mev=Ex1)
+        out["S_width_mev"] = S_width if S_width is not None else out["S3_keV"] * 1e-3
+        return out
+
+    E_mid = 0.5 * (float(args.E_min_mev) + float(args.E_max_mev))
+
+    def open_P0(info: dict) -> float:
+        """s-wave penetrability at E_max if open over the upper half of the window, else 0."""
+        threshold = (info["S3_keV"] - S_proj_keV) * 1e-3
+        E = float(args.E_max_mev) - threshold
+        if E <= 0.0 or threshold > E_mid:
+            return 0.0
+        M_res = rx.M_proj + rx.M_targ - info["M3_u"]
+        return float(penetrability_P_l_mev(0, info["Z3"], info["Z_res"], info["M3_u"], M_res,
+                                           E, rx.R0_fm))
+
+    auto = None
+    if choice == "gamma":
+        if exit_kind == "gamma":
+            raise ValueError("--third-channel gamma: the exit channel is already gamma decay.")
+        ch3 = {"kind": "gamma", "particle": None}
+    elif choice == "auto":
+        auto = {}
+        best = None
+        for sym in ("n", "p", "a"):
+            if sym in (exit_sym, proj_sym):
+                continue
+            info = particle(sym)
+            P0 = open_P0(info)
+            auto[sym] = {"S3_keV": info["S3_keV"], "P0_at_E_max": P0,
+                         "threshold_mev": (info["S3_keV"] - S_proj_keV) * 1e-3,
+                         "open_over_upper_half": P0 > 0.0}
+            if P0 > 0.0 and (best is None or P0 > best[0]):
+                best = (P0, info)
+        if best is not None:
+            ch3 = best[1]
+        elif exit_kind == "particle":
+            ch3 = {"kind": "gamma", "particle": None}
+        else:
+            return {"requested": "auto", "kind": None, "mode": "none", "auto_candidates": auto}
+    else:
+        if choice == exit_sym:
+            raise ValueError(f"--third-channel {choice}: that is the exit channel.")
+        ch3 = particle(choice)
+
+    ch3.update(requested=choice, auto_candidates=auto, header_overrides={},
+               ratesmc_env=None, ch3_q_keV=None, lump_gamma=False)
+    gc = rx.gamma_channel
+    if ch3["kind"] == "gamma":
+        if gc != 3:
+            raise ValueError(f"A gamma third channel needs the template's 'Gamma-ray channel number' "
+                             f"3 (it is {gc}).")
+        ch3["mode"] = "native_gamma"
+        return ch3
+    if exit_kind == "particle":
+        if gc != 3:
+            raise ValueError(f"A particle third channel of a particle exit needs the template's "
+                             f"'Gamma-ray channel number' 3 (it is {gc}).")
+        ch3["mode"] = "ratesmc_ch3_particle"
+        ch3["ratesmc_env"] = f"{ch3['Z3']} {ch3['M3_u']:.6f} {ch3['S3_keV']:.3f}"
+        ch3["lump_gamma"] = bool(getattr(args, "g3_lump_gamma", True))
+    else:
+        if gc != 2:
+            raise ValueError(f"A spectator particle of a gamma exit needs the template's "
+                             f"'Gamma-ray channel number' 2 (it is {gc}).")
+        ch3["mode"] = "native_spectator"
+        same = (rx.Z_exit == ch3["Z3"] and round(rx.M_exit) == ch3["A3"] and rx.S_exit_mev != 0.0
+                and not ch3["inelastic"])
+        if same:
+            # RatesMC reads the header's spectator particle: use its values.
+            ch3.update(M3_u=float(rx.M_exit), S3_keV=rx.S_exit_mev * 1e3,
+                       S_width_mev=rx.S_exit_mev, header_source="template")
+        else:
+            ch3["header_source"] = "rewritten"
+            ch3["header_overrides"] = {
+                "Zexitparticle": str(ch3["Z3"]),
+                "Aexitparticle": f"{ch3['M3_u']:.6f}",
+                "Jexitparticle": f"{ch3['spin']:g}",
+                "exit particle separation energy": f"{ch3['S3_keV']:.3f}",
+            }
+    ch3["ch3_q_keV"] = S_proj_keV - ch3["S3_keV"]
+    return ch3
+
+
+def _third_channel_models(ch3: dict, args, rx, compound: Tuple[int, int], exit_settings: dict):
+    """(particle model or None, gamma model or None, record) of the third channel."""
+    from nucres.physics import wigner_limit_eV
+
+    info = {}
+    particle_model = gamma_model = None
+    if ch3["kind"] == "particle":
+        theta2 = getattr(args, "g3_theta2_mean", None)
+        if theta2 is None:
+            if exit_settings.get("exit_kind") != "particle":
+                raise ValueError("A particle third channel of a gamma exit needs --g3-theta2-mean.")
+            M_res_exit = rx.M_proj + rx.M_targ - rx.M_exit
+            theta2 = float(args.Gamma_o_mean_eV) / wigner_limit_eV(rx.M_exit, M_res_exit, rx.R0_fm)
+            info["theta2_source"] = "exit channel (Gamma_o_mean_eV / its Wigner limit)"
+        else:
+            info["theta2_source"] = "--g3-theta2-mean"
+        if not theta2 > 0.0:
+            raise ValueError("--g3-theta2-mean must be positive.")
+        M_res3 = rx.M_proj + rx.M_targ - ch3["M3_u"]
+        wigner3 = wigner_limit_eV(ch3["M3_u"], M_res3, rx.R0_fm)
+        gamma2 = float(theta2) * wigner3
+        info.update(theta2_mean=float(theta2), wigner_eV=wigner3, gamma2_mean_eV=gamma2)
+        ejectile = dict(Z=ch3["Z3"], M=ch3["M3_u"], spin=ch3["spin"], parity=ch3["parity"])
+        particle_model = _summed_width_model(
+            "particle", ch3["Z_res"], ch3["A_res"], ch3["S_width_mev"], args, rx,
+            ejectile=ejectile, gamma2_mean_eV=gamma2, excited_only=ch3["inelastic"],
+            label=f"Third channel ({ch3['particle']})")
+        info["particle_level_density"] = particle_model.level_density_info
+    if ch3["kind"] == "gamma" or ch3.get("lump_gamma"):
+        gamma_model = _summed_width_model("gamma", compound[0], compound[1], 0.0, args, rx,
+                                          label="Third channel (gamma)")
+        info["gamma_level_density"] = gamma_model.level_density_info
+    return particle_model, gamma_model, info
+
+
+def _add_third_channel(resonances, ch3: dict, models, args, generated, opts) -> Tuple[list, dict]:
+    """
+    Resonances with Gamma_3 (eV), L3 and channel3 set, drawn on the stream
+    [seed, _CH3_STREAM_SALT] in ladder order: per resonance the particle
+    final states, then (lumped or gamma channel) the gamma final states.
+
+    A particle channel closed at E_r (ground state, or the first excited
+    state for inelastic scattering, also at E_r as written to `ecm_decimals`)
+    gets Gamma_3 = 0, lumped gamma included. L3 is the l (or gamma
+    multipolarity) of the largest particle (gamma) contribution; rows with
+    Gamma_3 = 0 keep L3 unset (the template default).
+    """
+    particle_model, gamma_model, _ = models
+    rng = np.random.default_rng(None if args.seed is None else [int(args.seed), _CH3_STREAM_SALT])
+    T = getattr(args, "g3_unitarity_limit", None)
+    if T is None:
+        T = getattr(args, "unitarity_limit", None)
+    spacing = _spacing_lookup(generated) if T else None
+    tag = ch3["particle"] or "g"
+    out = []
+    stats = {"n_ch3_open": 0, "n_ch3_closed": 0, "n_ch3_zero": 0, "n_ch3_final_states": 0}
+    for res in resonances:
+        E = res.E_r * 1e-6
+        pi = res.parity or 1
+        G, L = 0.0, None
+        if ch3["kind"] == "particle":
+            q = ch3["ch3_q_keV"]
+            is_open = (res.E_r * 1e-3 + q > 0.0
+                       and round(res.E_r * 1e-3, opts.ecm_decimals) + q > 0.0)
+            if not is_open:
+                stats["n_ch3_closed"] += 1
+                out.append(res)
+                continue
+            cap = dict(D_eV=spacing(res), unitarity_limit=T) if spacing else {}
+            pw = particle_model.exit_width(E, res.J, pi, rng, **cap)
+            G, L = pw.Gamma_eV, pw.L
+            stats["n_ch3_final_states"] += pw.n_open
+            if gamma_model is not None:
+                gw = gamma_model.exit_width(E, res.J, pi, rng)
+                G += gw.Gamma_eV
+                stats["n_ch3_final_states"] += gw.n_open
+            if L is None:
+                L = 0   # only lumped gamma: it follows the s-wave particle energy dependence
+        else:
+            gw = gamma_model.exit_width(E, res.J, pi, rng)
+            G, L = gw.Gamma_eV, gw.L
+            stats["n_ch3_final_states"] += gw.n_open
+        stats["n_ch3_open"] += 1
+        if G > 0.0:
+            out.append(replace(res, Gamma_3=G, L3=L, channel3=tag))
+        else:
+            stats["n_ch3_zero"] += 1
+            out.append(res)
+    return out, stats
+
+
+def _write_ch3_sidecar(path: Path, reaction: str, ch3: dict, info: dict) -> None:
+    """<reaction>.ch3.json beside the .in: what G3 is, for RatesMC and the cross sections."""
+    keys = ("requested", "kind", "mode", "particle", "Z3", "A3", "M3_u", "S3_keV", "ch3_q_keV",
+            "inelastic", "Ex1_mev", "spin", "parity", "lump_gamma", "ratesmc_env",
+            "header_source", "header_overrides", "auto_candidates")
+    data = {"reaction": reaction, "format": 1, "rng_stream_salt": _CH3_STREAM_SALT,
+            **{k: ch3.get(k) for k in keys},
+            "theta2_mean": info.get("theta2_mean"), "gamma2_mean_eV": info.get("gamma2_mean_eV")}
+    with atomic_open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True, default=str)
 
 
 def _convert_reduced_to_partial_widths(
@@ -1002,6 +1333,11 @@ def build_ratesmc_input(args) -> None:
         raise ValueError("The summed exit-width model requires auto_l2; use --exit-width-model ground-state with --no-auto-l2.")
     exit_settings = _exit_channel_settings(metadata, args)
     gen_exit = {"exit_kind": None} if summed else exit_settings
+    ch3 = {"requested": "none", "kind": None, "mode": "none"}
+    if str(getattr(args, "third_channel", "none") or "none").strip().lower() != "none":
+        from extract_resonance_data import load_reaction_params
+        ch3 = _third_channel_settings(metadata, args, load_reaction_params(template_path),
+                                      exit_settings, (Z_val, A_val))
     entrance = _entrance_settings(args, metadata, template_path, s1_val, s2_val,
                                   int(projectile_parity) * int(target_parity))
     entrance_l_values = entrance.pop("_l_values")
@@ -1135,6 +1471,20 @@ def build_ratesmc_input(args) -> None:
         if n_closed:
             print(f"Dropped {n_closed} resonances with no open final state.")
 
+    ch3_info, ch3_stats = {}, {}
+    if ch3["kind"] is not None:
+        from extract_resonance_data import load_reaction_params
+        models = _third_channel_models(ch3, args, load_reaction_params(template_path),
+                                       (Z_val, A_val), exit_settings)
+        ch3_info = models[2]
+        resonances, ch3_stats = _add_third_channel(resonances, ch3, models, args, generated, opts)
+        if ch3["ch3_q_keV"] is not None:
+            opts = replace(opts, ch3_q_keV=ch3["ch3_q_keV"])
+        what = ch3["particle"] or "gamma"
+        print(f"Third channel ({what}, {ch3['mode']}): G3 > 0 for "
+              f"{len(resonances) - ch3_stats['n_ch3_closed'] - ch3_stats['n_ch3_zero']} of "
+              f"{len(resonances)} resonances ({ch3_stats['n_ch3_closed']} below its threshold).")
+
     export_resonances = _convert_reduced_to_partial_widths(
         resonances,
         metadata,
@@ -1208,6 +1558,14 @@ def build_ratesmc_input(args) -> None:
                 "int_theta2_min": opts.int_theta2_min,
                 "int_lowest_n": opts.int_lowest_n,
             },
+            "third_channel": {
+                **{k: v for k, v in ch3.items() if k != "S_width_mev"},
+                "rng_stream_salt": _CH3_STREAM_SALT if ch3["kind"] is not None else None,
+                "unitarity_limit": (getattr(args, "g3_unitarity_limit", None)
+                                    if getattr(args, "g3_unitarity_limit", None) is not None
+                                    else unitarity_limit) if ch3["kind"] is not None else None,
+                **ch3_info,
+            },
             "levels_dir": str(args.levels_dir) if getattr(args, "levels_dir", None) is not None else None,
             "continuum_dU": getattr(args, "continuum_dU", 0.1),
             "final_state_level_density": final_state_ld,
@@ -1271,6 +1629,7 @@ def build_ratesmc_input(args) -> None:
         },
         "run": {
             "n_closed_final_states": n_closed,
+            "third_channel": ch3_stats,
             "seed": args.seed,
             "n_resonances_generated": count,
             "n_int_numerical": n_int,
@@ -1283,6 +1642,10 @@ def build_ratesmc_input(args) -> None:
     with atomic_open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(implicit_meta, fh, indent=2, sort_keys=True, default=str)
     print(f"Wrote implicit-value metadata to {meta_path}")
+    if ch3["kind"] is not None:
+        sidecar = output_path.with_name(output_path.stem + ".ch3.json")
+        _write_ch3_sidecar(sidecar, reaction_line, ch3, ch3_info)
+        print(f"Wrote third-channel sidecar {sidecar}")
     # The .in is written last: tesseract.py skips a run whose .in exists.
     inject_rows(
         template_path,
@@ -1291,6 +1654,7 @@ def build_ratesmc_input(args) -> None:
         header_line=header_line,
         n_random_samples=args.n_random_samples,
         clear_upper_limits=not getattr(args, "keep_upper_limits", False),
+        header_overrides=ch3.get("header_overrides") or None,
     )
     print(f"Wrote RatesMC.in with {count} resonances to {output_path}")
     if level_density.get("hfb_A_mismatch") or level_density.get("hfb_Z_mismatch"):
@@ -1806,6 +2170,35 @@ def parse_args() -> argparse.Namespace:
              "default $TALYS_LEVELS or next to talys on PATH.",
     )
 
+    p.add_argument(
+        "--third-channel",
+        choices=_THIRD_CHANNEL_CHOICES,
+        default="none",
+        help=(
+            "Third decay channel (RatesMC G3): none (default; output unchanged), auto (the "
+            "competing particle with its threshold in the lower half of the energy window and "
+            "the largest s-wave penetrability at --E-max-mev, else gamma for a particle exit), "
+            "gamma, or a particle p, n, a (the projectile "
+            "itself: inelastic scattering to excited target states). Needs "
+            "--exit-width-model summed. A particle third channel of a particle exit needs "
+            "the patched RatesMC (patches/ratesmc_ch3.patch)."
+        ),
+    )
+    p.add_argument(
+        "--g3-theta2-mean", type=float, default=None,
+        help="Mean dimensionless reduced width theta^2 of a particle third channel "
+             "(times its Wigner limit hbar^2/(mu R^2)); default: the exit channel's "
+             "(--Gamma-o-mean-eV over the exit Wigner limit), required for a gamma exit.",
+    )
+    p.add_argument(
+        "--g3-unitarity-limit", type=float, default=None,
+        help="Unitarity cap of the third-channel particle final states (default: --unitarity-limit).",
+    )
+    p.add_argument(
+        "--g3-lump-gamma", action=argparse.BooleanOptionalAction, default=True,
+        help="With a particle third channel of a particle exit, add the gamma width to G3 "
+             "(default), since RatesMC has three channels.",
+    )
     p.add_argument(
         "--continuum-dU",
         type=float,
