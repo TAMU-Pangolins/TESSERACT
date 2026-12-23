@@ -1,0 +1,112 @@
+RatesMC: seed the random number generator from RATESMC_SEED
+
+Against rlongland/RatesMC commit 3649f24 ("Output f.u.=0 when rate=0").
+With RATESMC_SEED set to a nonnegative decimal integer, RatesMC seeds its GSL
+generator with it instead of /dev/random or the clock, prints
+"Random seed N (RATESMC_SEED)", and writes "with seed N" in place of the date
+on line 2 of RatesMC.out, RatesMC.full and RatesMC.samp, so the same input and
+seed give byte-identical output. Unset or empty: unchanged behaviour. An
+invalid value stops RatesMC before it writes any rates.
+
+Build (see docs/configuration.md, [ratesmc] "Reproducible RatesMC runs"):
+  git clone https://github.com/rlongland/RatesMC && cd RatesMC
+  git checkout 3649f24
+  git apply /path/to/TESSERACT/patches/ratesmc_seed.patch
+  mkdir build && cd build && cmake .. && make
+
+diff --git a/src/Utilities.cpp b/src/Utilities.cpp
+index 62642be..ae0fa08 100644
+--- a/src/Utilities.cpp
++++ b/src/Utilities.cpp
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include <algorithm> // std::sort
++#include <cerrno>
+ #include <chrono>
+ #include <cstdlib>
+ #include <fstream>
+@@ -1281,6 +1282,26 @@ void transpose(std::vector<std::vector<double>> &b) {
+ }
+ 
+ //----------------------------------------------------------------------
++// RATESMC_SEED: a fixed seed for reproducible runs. Returns true and sets
++// *seed when the variable is set; exits on a value that is not a decimal
++// unsigned integer. Unset or empty keeps the /dev/random or clock seed.
++static bool seedFromEnvironment(unsigned long int *seed) {
++  const char *text = std::getenv("RATESMC_SEED");
++  if (text == NULL || *text == '\0')
++    return false;
++  char *end = NULL;
++  errno = 0;
++  unsigned long long value = std::strtoull(text, &end, 10);
++  if (*text == '-' || *text == '+' || *end != '\0' || errno == ERANGE ||
++      value > std::numeric_limits<unsigned long int>::max()) {
++    std::cerr << "ERROR: RATESMC_SEED must be a nonnegative integer, got '"
++              << text << "'" << std::endl;
++    exit(EXIT_FAILURE);
++  }
++  *seed = (unsigned long int)value;
++  return true;
++}
++
+ void writeOutputFileHeaders(Reaction *R) {
+ 
+   std::string hash = GIT_COMMIT_HASH;
+@@ -1288,11 +1309,17 @@ void writeOutputFileHeaders(Reaction *R) {
+   // current date/time based on current system
+   auto now = std::chrono::system_clock::now();
+   std::time_t now_time = std::chrono::system_clock::to_time_t(now);
++  // A seeded run records its seed instead of the date, so that the same
++  // input and seed give byte-identical output files.
++  unsigned long int seed;
++  std::string when = std::string("on ") + std::ctime(&now_time);
++  if (seedFromEnvironment(&seed))
++    when = "with seed " + std::to_string(seed) + "\n";
+ 
+   outfile << R->getName() << std::endl;
+   outfile << "Calculated with RatesMC " << VersionNumber
+-          << " (git hash:" << hash << ") on "
+-          << std::ctime(&now_time); // << std::endl;
++          << " (git hash:" << hash << ") "
++          << when; // << std::endl;
+   // outfile << "Calculated with RatesMC " << VersionNumber << " on " <<
+   // std::ctime(&now_time) << " git hash:" << hash;// <<  std::endl;
+   outfile << "Samples = " << NSamples << std::endl;
+@@ -1301,8 +1328,8 @@ void writeOutputFileHeaders(Reaction *R) {
+ 
+   outfullfile << R->getName() << std::endl;
+   outfullfile << "Calculated with RatesMC " << VersionNumber
+-              << " (git hash:" << hash << ") on "
+-              << std::ctime(&now_time); // << std::endl;
++              << " (git hash:" << hash << ") "
++              << when; // << std::endl;
+   outfullfile << "Samples = " << NSamples << std::endl;
+   outfullfile
+       << " T9      RRate_2low      RRate_low       Classical Rate  Median Rate"
+@@ -1311,8 +1338,8 @@ void writeOutputFileHeaders(Reaction *R) {
+ 
+   sampfile << R->getName() << std::endl;
+   sampfile << "Calculated with RatesMC " << VersionNumber
+-           << " (git hash:" << hash << ") on "
+-           << std::ctime(&now_time); // <<  std::endl;
++           << " (git hash:" << hash << ") "
++           << when; // <<  std::endl;
+ }
+ 
+ //----------------------------------------------------------------------
+@@ -1799,8 +1826,12 @@ void setupRandom() {
+   gsl_rng_env_setup();
+   T = gsl_rng_default;
+   r = gsl_rng_alloc(T);
+-  // Get a seed from either /dev/random, or the clock
+-  unsigned long int seed = random_seed();
++  // Get a seed from RATESMC_SEED, else from either /dev/random, or the clock
++  unsigned long int seed;
++  if (seedFromEnvironment(&seed))
++    std::cout << "Random seed " << seed << " (RATESMC_SEED)" << std::endl;
++  else
++    seed = random_seed();
+   // Set the seed in the RNG
+   gsl_rng_set(r, seed);
+ }

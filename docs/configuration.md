@@ -255,8 +255,48 @@ RatesMC runs in the background while `[integration]` and `[talys]` proceed
 | `concurrent` | `true` | Run RatesMC alongside the later steps; `false` runs it before them. |
 | `keep_integrand` | `false` | Retain the native integrand diagnostic. Otherwise redirect it to `/dev/null`; an existing regular file is archived as `.previous` (or a numbered variant) before suppression. |
 | `keep_sfactor` | `false` | Retain native S-factor samples. Otherwise suppress new writes while archiving any existing regular output. No downstream TESSERACT step reads this diagnostic. |
+| `ratesmc_seed` | `auto` | Seed of RatesMC's random number generator (see below). `auto`: run `j` uses the `[resonance]` `seed` + `j`, or runs unseeded if that `seed` is unset. An integer `n`: run `j` uses `n + j`. `none`: unseeded, RatesMC seeds itself from `/dev/random` or the clock. Seeds are taken modulo 2³². |
 
-Native verification uses unmodified RatesMC 2.3.0 from [rlongland/RatesMC](https://github.com/rlongland/RatesMC). The executable is called without arguments in each run directory, with `RatesMC.in` and its support files there. Console output is `RatesMC.stdout`; the program writes its own `RatesMC.log`. Successful RatesMC 2.3.0 calculations return status 1, so finite nonnegative ordered rate rows establish success. A failed requested calculation makes the pipeline or batch runner fail. All 64 templates pass current-format checks; native verification covers the documented integration cases, not every evaluation in the dataset.
+Native verification uses RatesMC 2.3.0 from [rlongland/RatesMC](https://github.com/rlongland/RatesMC). The executable is called without arguments in each run directory, with `RatesMC.in` and its support files there. Console output is `RatesMC.stdout`; the program writes its own `RatesMC.log`. Successful RatesMC 2.3.0 calculations return status 1, so finite nonnegative ordered rate rows establish success. A failed requested calculation makes the pipeline or batch runner fail. All 64 templates pass current-format checks; native verification covers the documented integration cases, not every evaluation in the dataset.
+
+### Reproducible RatesMC runs
+
+Each truth uses a single RatesMC sample, so RatesMC's own random draws move a
+single run's rate: unseeded, identical `.in` files gave rates scattered by
+×0.73–1.05 (16–84 %) at T9 = 0.5, although the medians over runs agreed to
+0.3 %. Upstream RatesMC seeds from `/dev/random` or the clock and has no seed
+option. `patches/ratesmc_seed.patch` (against rlongland/RatesMC commit
+`3649f24`) adds one: with `RATESMC_SEED` set, RatesMC seeds its GSL generator
+with it and writes `with seed N` in place of the date on line 2 of
+`RatesMC.out`, `RatesMC.full` and `RatesMC.samp`, so the same input and seed
+give byte-identical output. Without the variable it behaves as before. Build it
+with
+
+```bash
+git clone https://github.com/rlongland/RatesMC && cd RatesMC
+git checkout 3649f24
+git apply /path/to/TESSERACT/patches/ratesmc_seed.patch
+mkdir build && cd build && cmake .. && make
+```
+
+and point `ratesmc_bin` or `$RATESMC_BIN` at `build/RatesMC`.
+
+`tesseract.py` sets `RATESMC_SEED` for each seeded run and removes it (never
+inherits it) for an unseeded one; a seeded run also clears `GSL_RNG_TYPE` and
+`GSL_RNG_SEED`, so RatesMC uses its default mt19937 generator. The run's entry
+under `ratesmc.runs.<j>` in `<reaction>_meta.json` records `seed` (null when
+unseeded), `seed_source` (how it was derived) and `seed_applied` (whether the
+output header confirms the seed); `ratesmc.common.seed_mode` records the
+setting. An unpatched executable ignores the variable: with `auto` the run
+continues unseeded, with a warning and `seed_applied = false`; with an
+explicit integer the run fails and keeps no `<reaction>.out`. Runs that
+already have a valid `<reaction>.out` are not rerun, so seeding applies only to
+new RatesMC runs.
+
+Studies run before this option (all studies up to and including the HFB
+regeneration of December 2026) ran RatesMC unseeded; their meta files have no
+`seed` entry under `ratesmc`, and their truth rates cannot be reproduced run by
+run, only in distribution.
 
 ## [integration]
 

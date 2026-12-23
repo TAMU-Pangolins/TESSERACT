@@ -15,8 +15,9 @@ parameters; the configuration is maintained there rather than copied into this p
 First complete the
 [installation instructions](https://github.com/TAMU-Pangolins/TESSERACT#installation-guide):
 install the Python dependencies and HFB tables, make TALYS available on `PATH`,
-and configure an unmodified RatesMC 2.3.0 executable if you want its reference
-rates. If RatesMC cannot be found, its step is skipped; the other stages still run.
+and configure a RatesMC 2.3.0 executable if you want its reference rates
+(built with `patches/ratesmc_seed.patch` for reproducible runs; see
+[Reproducible RatesMC runs](configuration.md#reproducible-ratesmc-runs)). If RatesMC cannot be found, its step is skipped; the other stages still run.
 
 From the repository root, start with one realisation:
 

@@ -659,9 +659,79 @@ def _condense_contributions(src: Path, dst: Path, threshold: float = 1e-4) -> No
                     fout.write(f"{cols[0]} {name} {value}\n")
 
 
+# RatesMC seeds its GSL generator from RATESMC_SEED when the executable carries
+# patches/ratesmc_seed.patch; unpatched builds ignore the variable and seed from
+# /dev/random or the clock. The default mt19937 generator uses 32 bits of the
+# seed, so seeds are reduced modulo 2**32.
+_RATESMC_SEED_MODULUS = 2 ** 32
+_RATESMC_SEED_LINE = re.compile(r"\bwith seed (\d+)\s*$")
+
+
+def _parse_ratesmc_seed(ratesmc: dict, resonance: dict):
+    """Return (mode, base) for ratesmc_seed in [ratesmc].
+
+    mode is 'auto' (base: the [resonance] seed, or None when it is unset),
+    'none' (base None) or 'fixed' (base: the configured integer). Run j is
+    seeded with (base + j) mod 2**32. Exits on an invalid value.
+    """
+    value = str(ratesmc.get('ratesmc_seed', 'auto')).strip()
+    if value.lower() == 'none':
+        return 'none', None
+    if value.lower() == 'auto':
+        seed = resonance.get('seed')
+        if seed is None or not str(seed).strip():
+            return 'auto', None
+        try:
+            return 'auto', int(seed)
+        except ValueError:
+            sys.exit(f"[ratesmc] Invalid seed {seed!r} in [resonance]: must be an integer.")
+    try:
+        return 'fixed', int(value)
+    except ValueError:
+        sys.exit(f"[ratesmc] Invalid ratesmc_seed {value!r} in [ratesmc]: "
+                 "use auto, none or an integer.")
+
+
+def _ratesmc_run_seed(mode: str, base, j: int):
+    """Return (seed, source) for run j; seed is None for an unseeded run."""
+    if base is None:
+        source = ("none: RatesMC seeds itself from /dev/random or the clock" if mode == 'none'
+                  else "auto: no [resonance] seed, so RatesMC seeds itself")
+        return None, source
+    seed = (base + j) % _RATESMC_SEED_MODULUS
+    origin = "[resonance] seed" if mode == 'auto' else "ratesmc_seed"
+    return seed, f"{mode}: {origin} {base} + run {j} (mod 2**32)"
+
+
+def _ratesmc_environment(seed):
+    """Environment for one RatesMC run: RATESMC_SEED set for a seeded run, removed otherwise.
+
+    A seeded run also drops GSL_RNG_TYPE and GSL_RNG_SEED so that the
+    caller's environment cannot change the generator.
+    """
+    env = dict(os.environ)
+    env.pop('RATESMC_SEED', None)
+    if seed is not None:
+        env.pop('GSL_RNG_TYPE', None)
+        env.pop('GSL_RNG_SEED', None)
+        env['RATESMC_SEED'] = str(seed)
+    return env
+
+
+def _ratesmc_header_seed(path: Path):
+    """Seed that a patched RatesMC wrote into line 2 of its output, or None."""
+    try:
+        with open(path, errors="replace") as fh:
+            fh.readline()
+            match = _RATESMC_SEED_LINE.search(fh.readline())
+    except OSError:
+        return None
+    return int(match.group(1)) if match else None
+
+
 def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                      run_idx: int = None) -> None:
-    """Run unmodified RatesMC in each run directory and validate its rate table.
+    """Run RatesMC in each run directory and validate its rate table.
 
     RatesMC reads RatesMC.in and writes RatesMC.out in its working directory.
     Console output is kept in RatesMC.stdout because RatesMC writes its own log.
@@ -669,6 +739,8 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
     rate rows determine success. Invalid cached tables are recomputed, and any
     requested calculation that produces no valid rates fails the pipeline.
     An unresolved executable retains the existing optional-stage warning.
+    Runs are seeded through RATESMC_SEED as ratesmc_seed in [ratesmc] says
+    (patches/ratesmc_seed.patch); the seed is recorded in the run's meta.
     """
     reaction   = basics['reaction']
     output_dir = resonance.get('output_dir', 'outputs/')
@@ -684,6 +756,10 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                           {"binary": None, "status": f"not found{where}"}, {})
         return
     ratesmc_bin = ratesmc_bin.resolve()
+    seed_mode, seed_base = _parse_ratesmc_seed(ratesmc, resonance)
+    if seed_mode == 'auto' and seed_base is None:
+        print("[ratesmc] WARNING: ratesmc_seed = auto but [resonance] has no seed; "
+              "RatesMC runs unseeded and cannot be reproduced.", flush=True)
 
     mass_tables = _find_ratesmc_mass_tables(ratesmc_bin, ratesmc)
     if mass_tables is None:
@@ -699,12 +775,14 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
     ratesmc_common = {"binary": str(ratesmc_bin), "binary_source": binary_source,
                       "mass_tables": [str(p) for p in mass_tables or []],
                       "keep_integrand": _bool(ratesmc.get('keep_integrand'), False),
-                      "keep_sfactor": _bool(ratesmc.get('keep_sfactor'), False)}
+                      "keep_sfactor": _bool(ratesmc.get('keep_sfactor'), False),
+                      "seed_mode": str(ratesmc.get('ratesmc_seed', 'auto')).strip()}
     run_range = [run_idx] if run_idx is not None else range(runs)
     print(f"[ratesmc] using executable: {ratesmc_bin}")
     print(f"[ratesmc] processing run(s): {list(run_range)}")
 
     failed_runs = []
+    unseeded_runs = []
     n_skipped = 0
     for j in run_range:
         run_dir = Path(output_dir) / reaction / f"RUN_{j}"
@@ -720,7 +798,9 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                               {"status": "already had a valid .out file (not re-run)"})
             continue
 
-        print(f"[ratesmc] RUN_{j} ...", flush=True)
+        seed, seed_source = _ratesmc_run_seed(seed_mode, seed_base, j)
+        seed_info = {"seed": seed, "seed_source": seed_source}
+        print(f"[ratesmc] RUN_{j} (seed {seed if seed is not None else 'none'}) ...", flush=True)
         rates_out = run_dir / "RatesMC.out"
         if rates_out.exists():
             rates_out.unlink()      # never mistake a stale file for this run's output
@@ -752,6 +832,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                 result = subprocess.run(
                     [str(ratesmc_bin)],
                     cwd=scratch, stdout=log, stderr=subprocess.STDOUT,
+                    env=_ratesmc_environment(seed),
                 )
             keep = ["RatesMC.out", "RatesMC.full", "RatesMC.latex", "RatesMC.samp"]
             keep += [f for f, o in [('RatesMC.integ', 'keep_integrand'),
@@ -771,12 +852,27 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                   f"(exit code {result.returncode}); see {stdout_path}.", flush=True)
             _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
                               {"status": "no valid rates produced", "returncode": result.returncode,
-                               "log": str(stdout_path)})
+                               "log": str(stdout_path), **seed_info})
             continue
+        # A patched RatesMC writes the seed it used into the output header;
+        # an unpatched one ignores RATESMC_SEED and writes the date instead.
+        seed_info["seed_applied"] = seed is not None and _ratesmc_header_seed(rates_out) == seed
+        if seed is not None and not seed_info["seed_applied"]:
+            print(f"[ratesmc] WARNING: {ratesmc_bin} ignored RATESMC_SEED for RUN_{j}, so the "
+                  "run is unseeded; build RatesMC with patches/ratesmc_seed.patch.", flush=True)
+            if seed_mode == 'fixed':
+                # An explicit seed was asked for: keep no unseeded table that a
+                # later invocation would accept.
+                unseeded_runs.append(j)
+                _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
+                                  {"status": "RatesMC ignored the requested seed",
+                                   "returncode": result.returncode,
+                                   "log": str(stdout_path), **seed_info})
+                continue
         atomic_copyfile(rates_out, outfile)
         _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
                           {"status": "ok", "returncode": result.returncode, "rate_rows": n_rows,
-                           "log": str(stdout_path)})
+                           "log": str(stdout_path), **seed_info})
 
         log_text = stdout_path.read_text(errors="replace")
         if re.search(r"ERROR|WARNING|FATAL", log_text):
@@ -788,6 +884,9 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
 
     if failed_runs:
         raise RuntimeError(f"RatesMC produced no valid rates for run(s): {failed_runs}")
+    if unseeded_runs:
+        raise RuntimeError(f"RatesMC ignored ratesmc_seed for run(s) {unseeded_runs}: "
+                           f"{ratesmc_bin} lacks patches/ratesmc_seed.patch")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
