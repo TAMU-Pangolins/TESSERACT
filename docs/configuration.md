@@ -81,6 +81,8 @@ template's Resonant Contribution table, once per run.
 | `g3_unitarity_limit` | `unitarity_limit` | Unitarity cap of each third-channel particle final state. |
 | `g3_lump_gamma` | `true` | With a particle third channel of a particle exit, add the γ width to G3 (RatesMC has three channels only); above the particle's threshold it follows the particle's energy dependence, below it G3 is the γ width alone with γ energy dependence. |
 | `gamma_width_scale` | `1.0` | Factor on every γ width of the summed model: the summed γ exit (G2 of (α,γ)-type reactions), a γ third channel (`third_channel = gamma`) and the γ width lumped into a particle G3 (`g3_lump_gamma`). Particle widths are unchanged. `1.0` leaves the generated `.in` files and the run metadata byte-identical; another value is recorded in the run metadata, a set key in the provenance, and a run with no summed-model γ width warns that it has no effect. Truth v2: `0.414938` = 1/2.41, a data-based rescaling to the RIPL-3 (Mughabghab) ⟨Γ_γ⟩: 2.41 is the geometric mean of model (`talys_ld1`) / RIPL-3 ⟨Γ_γ⟩ over 17 entries ²⁸Al–⁴¹Ca, whose 16–84 % range of per-entry factors, ×1.19 to ×5.70, is carried as a systematic. |
+| `exit_channel_model` | `theta2` | Particle widths of the summed exit model and of a particle third channel (see "Exit-channel model" below); γ widths never change. `theta2`: one channel per final state (the lowest allowed l), mean θ² = `mean_o` (`g3_theta2_mean` for G3), `unitarity_limit` per final state; the generated `.in` files and the run metadata are byte-identical to those without the key. `hf`: every (l, s) channel with l ≤ l_min + 4, the same θ² per channel, the cap per channel. `hfsf`: the same channel sum with a constant nucleon strength function, ⟨γ_c²⟩ = S_x γ_W² D_Jπ, cap per channel. A non-default value is recorded in the run metadata (`exit_channel_model`: model, l window, S values and their source) and, when set, in the provenance; a run with no summed-model particle width warns that it has no effect. |
+| `exit_S_p`, `exit_S_n` | per `level_density_source` (table below) | Proton and neutron strength functions S (MeV⁻¹) of `exit_channel_model = hfsf`; only with `hfsf` (another model stops with an error). The defaults exist for `talys_ld1`, `talys_ld2` and corrected `hfb` (`hfb_corrections` or an explicit `hfb_correction`, `level_density_jpi = hfb`); otherwise give the value. Other ejectiles (α) have no strength function and stop the run, including an α third channel picked by `third_channel = auto`; use `hf` or another `third_channel` there. |
 | `truth_model_version` | unset | Label of the truth preset (e.g. `2`), recorded in the provenance of every run with `third_channel`. A label only: it switches nothing, every key it stands for must be set explicitly. |
 | `auto_l2` | `true` | Ground-state model: lowest exit l (particle) or multipolarity (gamma) allowed by the resonance, ejectile and final-state J^pi; resonances that cannot decay are dropped. `false` uses the fixed `l2` (ground-state model only; the summed model needs it `true`). |
 | `l2`, `l3` | `1`, `0` | Fixed exit l (with `auto_l2 = false`) and spectator l. |
@@ -95,7 +97,7 @@ template's Resonant Contribution table, once per run.
 | `empirical_tau` | `0.6` | Envelope factor: ln M ~ N(−τ²/2, τ²), one draw per J^π per block. 0.6 for the sd-shell (A = 28–40); 0.85 for light/mirror systems. |
 | `empirical_block_mev` | `2.5` | Length (MeV) of the envelope blocks, block = ⌊(E_r − `E_min_mev`)/length⌋. Not constrained by the data. |
 | `mean_o` | `0.0045` | Particle exits: mean exit reduced width as a fraction of the Wigner limit ħ²/(μR²) of ejectile + residual (one value for every final state in the summed model). Gamma exits: the mean gamma width in eV in the ground-state model; unused in the summed model, where gamma widths come from strength functions (E1/M1/E2) and the HFB density. |
-| `unitarity_limit` | unset | Keep each particle channel's transmission 2π⟨Γ⟩/D at or below this value (e.g. `1`), with D the spacing of the resonance's own J^π sequence from the HFB density. Where `mean_i`/`mean_o` would exceed it, the mean reduced width becomes T·D/(4πP_l); each sampled width is scaled by the same factor, so its fluctuation is kept. Below the crossover (low energies, small P_l, large D) the input mean is unchanged. With `entrance_width_model = strength_function` the entrance mean is the level's own s·D_Jπ (times the `entrance_sum_l` factor), so T = 4π s P_l and the cap acts only above the barrier (4π s P_l > 1); with `entrance_sum_l` each allowed l is capped separately, so a J^π formed by n open l can reach n. Without it, a fixed fraction of the Wigner limit puts more strength into every level as the level density rises, and the summed Breit-Wigner cross section can exceed the unitarity limit at higher energies. Summed exit model: applied to each final state. |
+| `unitarity_limit` | unset | Keep each particle channel's transmission 2π⟨Γ⟩/D at or below this value (e.g. `1`), with D the spacing of the resonance's own J^π sequence from the HFB density. Where `mean_i`/`mean_o` would exceed it, the mean reduced width becomes T·D/(4πP_l); each sampled width is scaled by the same factor, so its fluctuation is kept. Below the crossover (low energies, small P_l, large D) the input mean is unchanged. With `entrance_width_model = strength_function` the entrance mean is the level's own s·D_Jπ (times the `entrance_sum_l` factor), so T = 4π s P_l and the cap acts only above the barrier (4π s P_l > 1); with `entrance_sum_l` each allowed l is capped separately, so a J^π formed by n open l can reach n. Without it, a fixed fraction of the Wigner limit puts more strength into every level as the level density rises, and the summed Breit-Wigner cross section can exceed the unitarity limit at higher energies. Summed exit model: applied to each final state (`exit_channel_model = theta2`) or to each (l, s) channel (`hf`, `hfsf`). |
 | `cluster_density` | `0` (off) | α-cluster component on top of the Porter-Thomas entrance widths: strong-α states per MeV. N ~ Poisson(density × window) states, each with an energy uniform in the window, an entrance l drawn with `cluster_l_weights` from the lowest l of the formable natural-parity J^π sequences, and θ² from a truncated log-normal; the nearest level of such a sequence (each level at most once) gets its entrance reduced width raised to max(current, θ² γ_W²), γ_W² = ħ²/(μR²). The level count is unchanged, and `unitarity_limit` still applies. A separate random stream (from `seed`) keeps the levels and Porter-Thomas widths identical with clusters on or off. The boosted levels (E, J^π, l, θ²) are recorded in the run metadata. Calibration from evaluated α widths, A = 18–40: about 1–3 per MeV within 3–4 MeV of the α threshold. Use it with the Porter–Thomas distribution, not with `entrance_theta2_distribution = empirical`, whose tail already contains the cluster states. |
 | `cluster_window_mev` | `4` | Cluster states lie between threshold and this energy (MeV), intersected with [`E_min_mev`, `E_max_mev`]. |
 | `cluster_theta2_median`, `cluster_sigma_ln`, `cluster_theta2_max` | `0.45`, `0.9`, `2` | Log-normal of the cluster θ² (median, log width), truncated above at the maximum. |
@@ -297,6 +299,64 @@ sampled resonances as the complete set; `build_ratesmc_input.py
 --keep-upper-limits` keeps them (not a `tesseract.in` key).
 `build_ratesmc_input.py --help` lists further options for standalone use
 (e.g. `--exf-kev`, which then requires `--final-spin`/`--final-parity`).
+
+### Exit-channel model
+
+`exit_channel_model` sets how a resonance's particle width to one final state
+f (J_f^π_f, at E_x,f, decay energy E_f = E_r + S_proj − S_exit − E_x,f) is
+built, for the summed exit (G2) and a particle third channel (G3):
+
+| model | channels per final state | mean width per channel | cap |
+| --- | --- | --- | --- |
+| `theta2` (default) | one, the lowest allowed l | 2 P_l(E_f) θ² γ_W² | T·D/2π per final state |
+| `hf` | every (l, s) with l ≤ l_min + 4 | 2 P_l(E_f) θ² γ_W² | T·D/2π per channel |
+| `hfsf` | every (l, s) with l ≤ l_min + 4 | 2 P_l(E_f) S_x γ_W² D | T·D/2π per channel |
+
+θ² is `mean_o` (or `g3_theta2_mean`), γ_W² = ħ²/(μR²) of the ejectile and
+residual, T the `unitarity_limit` (`g3_unitarity_limit`) and D (MeV in the
+width, eV in the cap) the spacing of the resonance's own J^π sequence in the
+compound nucleus (`level_density_source`). The channel spin s runs from
+|J_f − s_e| to J_f + s_e (s_e = 1/2 for nucleons), l from |J − s| to J + s with
+parity π = π_f π_e (−1)^l, and l ≤ 8; l_min is the lowest such l (the l of
+`theta2`). With `hfsf` the transmission per channel is T_c = 2π⟨Γ_c⟩/D =
+4π P_l γ_W² S_x, independent of the compound density, so the width no longer
+grows with ρ_CN as a constant θ² does. `hfsf` needs D for every resonance,
+also without `unitarity_limit`; a resonance whose J^π density is zero or
+unknown at E_r stops the run with an error rather than getting a zero or
+infinite width. The cap is a guard on each channel (a final state with n
+open channels can reach n·T).
+
+Porter–Thomas: each channel of a discrete level gets its own χ²₁ draw, each
+channel of a continuum bin of N states a χ²_N draw (the exit width is the sum
+over the channels). L2 (L3) and E_xf are those of the largest single draw.
+`hf` and `hfsf` therefore consume a different number of draws from the exit
+stream ([`seed`, 1]) and from the third-channel stream ([`seed`, 4177]) than
+`theta2`; the ladder, G1, the cluster draws and the other streams are
+unchanged, so `hf`/`hfsf` runs pair seed for seed with `theta2` runs.
+`FinalStateModel.partial_mean_widths` returns the mean width per final state
+(after the caps, before the draws) with the same code path, for analysis.
+
+The strength functions are data only (`scripts/derive_nucleon_strength.py`,
+the frozen rule of the exit-channel preregistration). S_p is the geometric
+mean of the measured ⟨θ_p²⟩ ρ_Jπ(CN, E_x) over the 12 (p,p) resonance sequences
+of ³⁶Ar, ⁴⁰Ca, ⁴³Sc and ⁴⁵Sc of Pogrebnyak et al., PRC 88, 015808 (2013),
+Table II (R0 = 1.25 fm, E_x the middle of each sequence). S_n is the geometric
+mean of θ²_eq ρ̄_Jπ(CN, S_n) over the RIPL-3 s-wave strength functions S0 of
+²⁵Mg, ²⁷Al, ²⁸Si, ³¹P, ³²S, ³⁵Cl, ³⁹K and ⁴⁰Ca, θ²_eq = S0 D0 / (2 k(1 eV) R ⟨g⟩ γ_W²),
+k(1 eV) the neutron wave number at 1 eV, R = 1.25 (1 + A^{1/3}) fm, ρ̄ the mean over the s-wave J. ρ is the compound
+density of the run's own `level_density_source`, so S follows the source;
+the scatter (geometric standard deviation over the sequences or targets) is a
+systematic of S, not a fit uncertainty:
+
+| `level_density_source` | S_p (MeV⁻¹) | n | scatter | S_n (MeV⁻¹) | n | scatter |
+| --- | --- | --- | --- | --- | --- | --- |
+| `talys_ld1` | 0.0659 | 12 | ×1.99 | 0.0304 | 8 | ×2.63 |
+| `talys_ld2` | 0.0734 | 12 | ×2.18 | 0.0276 | 8 | ×2.70 |
+| `hfb` (corrected) | 0.0677 | 12 | ×3.23 | 0.0475 | 8 | ×2.71 |
+
+The data reject a constant θ² for nucleon widths: log θ² falls with log ρ_CN
+(slope about −0.6 with the HFB density, −0.9 to −1.2 with the observed
+density, against 0 for a constant θ² and −1 for a constant S).
 
 ## [ratesmc]
 

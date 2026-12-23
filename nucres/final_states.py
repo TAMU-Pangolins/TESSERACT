@@ -8,6 +8,10 @@ Porter-Thomas (chi^2, nu = 1) draw about that state's mean partial width:
 * particle exits:  <Gamma_f> = 2 <gamma^2> P_l(E_f),
   E_f = E_r + S_proj - S_exit - E_x,f, l = lowest allowed by J^pi, the
   ejectile's and the state's J^pi; one <gamma^2> (reduced width) for all f.
+  This is exit_channel_model "theta2" (default). "hf" sums every (l, s)
+  channel with l <= l_min + 4 at the same <gamma^2>, "hfsf" the same channels
+  with a constant nucleon strength function, <gamma_c^2> = S gamma_W^2 D
+  (NUCLEON_STRENGTH_FUNCTIONS); both cap and draw per channel.
 * gamma exits (Hauser-Feshbach strength-function form):
   <Gamma_f> = f_XL(E_gamma) E_gamma^(2L+1) D_Jpi(E_x,i),
   E_gamma = E_r + S_proj - E_x,f, L = lowest multipole (E or M by the
@@ -246,6 +250,75 @@ class ExitWidth:
     n_open: int         # number of discrete states + continuum bins contributing
 
 
+# Exit-channel models of particle widths (exit_channel_model).
+EXIT_CHANNEL_MODELS = ("theta2", "hf", "hfsf")
+
+# l window of the channel sum: channels with l <= l_min + EXIT_L_WINDOW.
+EXIT_L_WINDOW = 4
+
+# Nucleon strength functions S = <theta^2> rho_Jpi(CN) (MeV^-1) of the hfsf
+# model per level-density source, from scripts/derive_nucleon_strength.py
+# (frozen rule of the exit-channel preregistration prereg_exit_v1, section 3;
+# data only, nothing fitted to a model output):
+#   S_p: geometric mean of <theta_p^2> rho_Jpi(src; CN, E_x) over the 12 proton
+#        sequences of 36Ar, 40Ca, 43Sc and 45Sc of Pogrebnyak et al., PRC 88,
+#        015808 (2013), Table II (R0 = 1.25 fm), E_x the middle of each range;
+#   S_n: geometric mean of theta^2_eq rho_bar_Jpi(src; CN, S_n) over the RIPL-3
+#        s-wave strength functions S0 of 25Mg, 27Al, 28Si, 31P, 32S, 35Cl, 39K
+#        and 40Ca, theta^2_eq = S0 D0 / (2 k(1 eV) R <g> gamma_W^2).
+# "scatter" is the geometric standard deviation (a factor) over the n
+# sequences / targets, a systematic of S. Values are the script's output to
+# 3 significant figures (2026-12-23, from the checked-in data/densities TALYS
+# tables and the RIPL-3 HFB tables with the .cor corrections): talys_ld1
+# 0.06587 / 0.03038, quoted as 0.066 / 0.030 in the preregistration (whose
+# prototype also used k(1 eV) with mu in neutron masses, giving S_n 0.03025;
+# the script uses mu in u).
+NUCLEON_STRENGTH_FUNCTIONS = {
+    "talys_ld1": {"S_p": 0.0659, "S_n": 0.0304, "n_p": 12, "n_n": 8,
+                  "scatter_p": 1.99, "scatter_n": 2.63},
+    "talys_ld2": {"S_p": 0.0734, "S_n": 0.0276, "n_p": 12, "n_n": 8,
+                  "scatter_p": 2.18, "scatter_n": 2.70},
+    "hfb":       {"S_p": 0.0677, "S_n": 0.0475, "n_p": 12, "n_n": 8,
+                  "scatter_p": 3.23, "scatter_n": 2.71},
+}
+
+
+def exit_channels(J: float, pi: int, s_e: float, pi_e: int, J_f: float, pi_f: int,
+                  l_max: int = 8, l_window: Optional[int] = EXIT_L_WINDOW) -> Tuple[Tuple[int, float], ...]:
+    """
+    (l, s) exit channels of a J^pi resonance decaying to a J_f^pi_f state by an
+    ejectile of spin s_e and parity pi_e.
+
+    Channel spin s = |J_f - s_e| ... J_f + s_e; l = |J - s| ... J + s (the
+    rounding of nucres.generator._allowed_L_values, so the lowest l is the one
+    of the theta2 model) with parity pi = pi_f pi_e (-1)^l and l <= l_max; then
+    only l <= l_min + l_window (l_min the lowest allowed l; no window for
+    None). Ordered by l, then s. Inconsistent spins (J - s half-integer)
+    give no channel.
+    """
+    return _exit_channels(float(J), int(pi), float(s_e), int(pi_e), float(J_f), int(pi_f),
+                          int(l_max), None if l_window is None else int(l_window))
+
+
+@lru_cache(maxsize=100000)
+def _exit_channels(J, pi, s_e, pi_e, J_f, pi_f, l_max, l_window):
+    out = []
+    for two_s in range(int(round(2 * abs(J_f - s_e))), int(round(2 * (J_f + s_e))) + 1, 2):
+        if (int(round(2 * J)) - two_s) % 2:
+            continue   # J - s half-integer: inconsistent spins, no channel
+        s = two_s / 2.0
+        for l in range(int(np.ceil(abs(J - s))), int(np.floor(J + s)) + 1):
+            if l <= l_max and pi == pi_f * pi_e * (-1) ** l:
+                out.append((l, s))
+    if not out:
+        return ()
+    out.sort()
+    if l_window is not None:
+        l_min = out[0][0]
+        out = [c for c in out if c[0] <= l_min + l_window]
+    return tuple(out)
+
+
 class FinalStateModel:
     """
     Summed exit widths for one reaction.
@@ -259,17 +332,44 @@ class FinalStateModel:
       callable P(E), and the mean reduced width (eV) per final state.
     gamma exits: compound HFB record (for D) and its A; gamma_width_scale
       multiplies every mean gamma width (ignored for particle exits).
+
+    exit_channel_model (particle exits only; gamma widths never change):
+      "theta2" (default) one channel per final state, the lowest allowed l,
+        <Gamma_f> = 2 P_l gamma2_mean_eV, capped at T = 2 pi <Gamma_f> / D <=
+        unitarity_limit per final state;
+      "hf" every (l, s) channel with l <= l_min + 4 (exit_channels), each
+        <Gamma_c> = 2 P_l gamma2_mean_eV, capped per channel;
+      "hfsf" the same channel sum with <gamma_c^2> = strength_function *
+        wigner_eV * D_Jpi(CN, E) (strength_function in MeV^-1, D in MeV, i.e.
+        T_c = 4 pi P_l gamma_W^2 S), capped per channel. Needs the
+        resonance's own J^pi spacing D_eV.
     """
 
     def __init__(self, kind, final_Z, final_A, levels: Sequence[Level], continuum: Continuum,
                  S_proj, S_exit=0.0, ejectile_spin=0.5, ejectile_parity=1,
                  pen=None, gamma2_mean_eV=None, compound_record=None, compound_A=None,
-                 l_max=8, gamma_width_scale: float = 1.0):
+                 l_max=8, gamma_width_scale: float = 1.0, exit_channel_model: str = "theta2",
+                 strength_function: Optional[float] = None, wigner_eV: Optional[float] = None):
         scale = float(gamma_width_scale)
         if not (np.isfinite(scale) and scale > 0.0):
             raise ValueError(f"gamma_width_scale must be finite and positive; got {gamma_width_scale!r}.")
+        ecm = str(exit_channel_model).strip().lower()
+        if ecm not in EXIT_CHANNEL_MODELS:
+            raise ValueError(f"exit_channel_model must be one of {', '.join(EXIT_CHANNEL_MODELS)}; "
+                             f"got {exit_channel_model!r}.")
+        if kind != "particle" and ecm != "theta2":
+            raise ValueError(f"exit_channel_model = {ecm} applies to particle widths only, "
+                             f"not to a {kind} model.")
+        if ecm == "hfsf":
+            for name, v in (("strength_function", strength_function), ("wigner_eV", wigner_eV)):
+                if v is None or not (np.isfinite(float(v)) and float(v) > 0.0):
+                    raise ValueError(f"exit_channel_model = hfsf needs a finite positive {name}; "
+                                     f"got {v!r}.")
         self.kind = kind
         self.gamma_width_scale = scale
+        self.exit_channel_model = ecm
+        self.strength_function = None if strength_function is None else float(strength_function)
+        self.wigner_eV = None if wigner_eV is None else float(wigner_eV)
         self.Z, self.A = int(final_Z), int(final_A)
         self.levels = list(levels)
         self.cont = continuum
@@ -280,6 +380,11 @@ class FinalStateModel:
         self.cn = compound_record
         self.cn_A = compound_A
         self.l_max = int(l_max)
+
+    @property
+    def needs_spacing(self) -> bool:
+        """True if the widths need the resonance's J^pi spacing D even without a unitarity cap."""
+        return self.exit_channel_model == "hfsf"
 
     # -- selection rules (cached per J^pi pair) --------------------------------
     @staticmethod
@@ -316,13 +421,42 @@ class FinalStateModel:
         m = np.where(E > 0.0, 2.0 * self.g2 * self.pen(l)(np.clip(E, 1e-9, None)), 0.0)
         return m, l
 
-    def exit_width(self, E_r: float, J: float, pi: int, rng, D_eV: Optional[float] = None,
-                   unitarity_limit: Optional[float] = None) -> ExitWidth:
-        """Summed exit width of a resonance at E_r (MeV, CM) with J^pi.
+    def _channel_means(self, J, pi, J_f, pi_f, E_x, E_r, red, cap):
+        """hf / hfsf: [(l, mean width per channel (eV), capped)] to states J_f^pi_f at E_x."""
+        chans = exit_channels(J, pi, self.s_e, self.pi_e, J_f, pi_f, self.l_max)
+        if not chans:
+            return []
+        E = E_r + self.S_proj - self.S_exit - np.asarray(E_x, dtype=float)
+        Ec = np.clip(E, 1e-9, None)
+        by_l = {}
+        out = []
+        for l, _s in chans:
+            if l not in by_l:
+                m = np.where(E > 0.0, 2.0 * red * self.pen(l)(Ec), 0.0)
+                if cap is not None:
+                    m = np.minimum(m, cap)
+                by_l[l] = m
+            out.append((l, by_l[l]))
+        return out
 
-        With `unitarity_limit` T and the resonance's level spacing `D_eV` (its
-        own J^pi sequence), each particle final state's mean width is capped at
-        T D / (2 pi), so its transmission 2 pi <Gamma_f> / D stays <= T.
+    def _reduced_width_per_channel(self, D_eV):
+        """Mean reduced width (eV) of one (l, s) channel: hf gamma2_mean; hfsf S gamma_W^2 D."""
+        if self.exit_channel_model == "hf":
+            return float(self.g2)
+        if D_eV is None or not (np.isfinite(D_eV) and D_eV > 0.0):
+            raise ValueError(
+                f"exit_channel_model = hfsf needs the resonance's J^pi level spacing D, got "
+                f"D_eV = {D_eV!r} (no compound level density of that J^pi at E_r).")
+        return self.strength_function * self.wigner_eV * float(D_eV) * 1e-6
+
+    def _final_states(self, E_r, J, pi, D_eV, unitarity_limit):
+        """
+        Mean widths after the caps, before the Porter-Thomas draws, per final
+        state: yields (index, E_x, n, [(L, mean)]) for each discrete level
+        (index into self.levels, n None, means scalars) and for each continuum
+        J^pi block (index None, E_x the bin centres, n the expected numbers of
+        states, means arrays per bin). Closed states are skipped (levels) or
+        have mean 0 (bins).
         """
         cap = (unitarity_limit * D_eV / (2.0 * np.pi)
                if (self.kind != "gamma" and unitarity_limit and D_eV and np.isfinite(D_eV)) else None)
@@ -330,19 +464,24 @@ class FinalStateModel:
         if self.kind == "gamma":
             rho = level_density_Jpi(self.cn, self.cn_A, E_r + self.S_proj, J, pi)
             D = 1.0 / rho if rho > 0.0 else 0.0
+        multi = self.kind == "particle" and self.exit_channel_model != "theta2"
+        red = self._reduced_width_per_channel(D_eV) if multi else None
 
-        total, best, best_L, best_E, n_open = 0.0, 0.0, None, 0.0, 0
-        for lv in self.levels:
-            m, L = self._means(J, pi, lv.J, lv.parity, lv.E, E_r, D)
-            if m is None or float(m) <= 0.0:
-                continue
-            if cap is not None:
-                m = np.minimum(m, cap)
-            g = float(m) * rng.chisquare(1)
-            total += g
-            n_open += 1
-            if g > best:
-                best, best_L, best_E = g, L, lv.E
+        for i, lv in enumerate(self.levels):
+            if multi:
+                chans = [(l, m) for l, m in
+                         self._channel_means(J, pi, lv.J, lv.parity, lv.E, E_r, red, cap)
+                         if float(m) > 0.0]
+                if not chans:
+                    continue
+            else:
+                m, L = self._means(J, pi, lv.J, lv.parity, lv.E, E_r, D)
+                if m is None or float(m) <= 0.0:
+                    continue
+                if cap is not None:
+                    m = np.minimum(m, cap)
+                chans = [(L, m)]
+            yield i, lv.E, None, chans
         c = self.cont
         if c.U.size:
             for parity, N in ((1, c.N_pos), (-1, c.N_neg)):
@@ -350,20 +489,81 @@ class FinalStateModel:
                     n = N[:, k]
                     if not np.any(n > 1e-6):
                         continue
-                    m, L = self._means(J, pi, float(J_f), parity, c.U, E_r, D)
-                    if m is None:
-                        continue
-                    if cap is not None:
-                        m = np.minimum(m, cap)
-                    ok = (m > 0.0) & (n > 1e-6)
-                    if not np.any(ok):
-                        continue
-                    g = m[ok] * rng.chisquare(n[ok])  # sum of n Porter-Thomas draws per bin
-                    total += float(g.sum())
-                    n_open += int(ok.sum())
-                    i = int(np.argmax(g))
-                    if g[i] > best:
-                        best, best_L, best_E = float(g[i]), L, float(c.U[ok][i])
+                    if multi:
+                        chans = self._channel_means(J, pi, float(J_f), parity, c.U, E_r, red, cap)
+                        if not chans:
+                            continue
+                    else:
+                        m, L = self._means(J, pi, float(J_f), parity, c.U, E_r, D)
+                        if m is None:
+                            continue
+                        if cap is not None:
+                            m = np.minimum(m, cap)
+                        chans = [(L, m)]
+                    yield None, c.U, n, chans
+
+    def partial_mean_widths(self, E_r: float, J: float, pi: int, D_eV: Optional[float] = None,
+                            unitarity_limit: Optional[float] = None) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Mean partial widths (eV) per final state of a resonance at E_r (MeV,
+        CM) with J^pi: after the unitarity caps, before the Porter-Thomas
+        draws, summed over the (l, s) channels.
+
+        Returns (E_x, widths): the discrete levels (self.levels order, 0 when
+        closed), then the continuum bins (self.cont.U), each bin summed over
+        J_f^pi_f of <Gamma> times its expected number of states N. The sum of
+        `widths` is the expectation of exit_width(...).Gamma_eV, which uses the
+        same code path (same arguments).
+        """
+        nlev = len(self.levels)
+        E_x = np.concatenate([np.array([lv.E for lv in self.levels], dtype=float),
+                              np.asarray(self.cont.U, dtype=float)])
+        out = np.zeros(E_x.size)
+        for i, _E, n, chans in self._final_states(E_r, J, pi, D_eV, unitarity_limit):
+            if i is not None:
+                out[i] += sum(float(m) for _L, m in chans)
+                continue
+            for _L, m in chans:
+                ok = (m > 0.0) & (n > 1e-6)
+                out[nlev:] += np.where(ok, m * n, 0.0)
+        return E_x, out
+
+    def exit_width(self, E_r: float, J: float, pi: int, rng, D_eV: Optional[float] = None,
+                   unitarity_limit: Optional[float] = None) -> ExitWidth:
+        """Summed exit width of a resonance at E_r (MeV, CM) with J^pi.
+
+        With `unitarity_limit` T and the resonance's level spacing `D_eV` (its
+        own J^pi sequence), each particle final state's mean width (theta2) or
+        each (l, s) channel's (hf, hfsf) is capped at T D / (2 pi), so its
+        transmission 2 pi <Gamma> / D stays <= T. hfsf needs `D_eV` always.
+
+        Porter-Thomas: one chi^2_1 draw per open channel of a discrete level,
+        one chi^2_N draw per channel of a continuum bin of N states. L and
+        Exf_MeV are those of the largest single draw.
+        """
+        total, best, best_L, best_E, n_open = 0.0, 0.0, None, 0.0, 0
+        for i, E_x, n, chans in self._final_states(E_r, J, pi, D_eV, unitarity_limit):
+            if i is not None:
+                for L, m in chans:
+                    g = float(m) * rng.chisquare(1)
+                    total += g
+                    if g > best:
+                        best, best_L, best_E = g, L, E_x
+                n_open += 1
+                continue
+            any_ok = None
+            for L, m in chans:
+                ok = (m > 0.0) & (n > 1e-6)
+                if not np.any(ok):
+                    continue
+                any_ok = ok if any_ok is None else (any_ok | ok)
+                g = m[ok] * rng.chisquare(n[ok])  # sum of n Porter-Thomas draws per bin
+                total += float(g.sum())
+                j = int(np.argmax(g))
+                if g[j] > best:
+                    best, best_L, best_E = float(g[j]), L, float(E_x[ok][j])
+            if any_ok is not None:
+                n_open += int(any_ok.sum())
         return ExitWidth(total, best_L, best_E, n_open)
 
 

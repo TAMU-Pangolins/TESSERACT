@@ -613,10 +613,18 @@ def _summed_width_model(kind: str, final_Z: int, final_A: int, S_exit_mev: float
                     Emin_mev=5e-3, Emax_mev=max(U_max + E_cut, 1.0) + 1.0, npts=400)
             return cache[l]
 
+        ecm = _exit_channel_model_settings(args)
+        extra = {}
+        if ecm["model"] != "theta2":   # default: the theta2 model as before
+            from nucres.physics import wigner_limit_eV
+            extra = dict(exit_channel_model=ecm["model"],
+                         wigner_eV=wigner_limit_eV(M_ej, M_res, rx.R0_fm))
+            if ecm["model"] == "hfsf":
+                extra["strength_function"] = _exit_strength_function(ecm, Z_ej, M_ej, label)
         model = FinalStateModel(
             **common, ejectile_spin=ejectile["spin"],
             ejectile_parity=ejectile["parity"], pen=pen,
-            gamma2_mean_eV=float(gamma2_mean_eV))
+            gamma2_mean_eV=float(gamma2_mean_eV), **extra)
     else:
         model = FinalStateModel(**common, compound_record=record, compound_A=final_A,
                                 gamma_width_scale=_gamma_width_scale(args))
@@ -629,6 +637,91 @@ def _summed_width_model(kind: str, final_Z: int, final_A: int, S_exit_mev: float
           f"up to {E_cut:.3f} MeV, {ld_info['source']} continuum ({ld_info['tab_path']}) above "
           f"({continuum.U.size} bins of {getattr(args, 'continuum_dU', 0.1)} MeV).")
     return model
+
+
+def _exit_channel_model_settings(args) -> dict:
+    """
+    --exit-channel-model and the hfsf nucleon strength functions (MeV^-1).
+
+    "theta2" (default): one channel per final state with the constant theta^2
+    of --Gamma-o-mean-eV (unchanged). "hf": every (l, s) channel with
+    l <= l_min + 4, constant theta^2 per channel. "hfsf": the same channel sum
+    with <gamma_c^2> = S_x gamma_W^2 D_Jpi(CN, E). S_p, S_n come from
+    --exit-S-p / --exit-S-n, else from the per-source table
+    nucres.final_states.NUCLEON_STRENGTH_FUNCTIONS (derived for the default
+    level-density treatment of each source: HFB with the RIPL-3 corrections,
+    or an explicit correction of the compound nucleus, and its own J^pi split). Applies to particle exits and particle third
+    channels; gamma widths never change.
+    """
+    from nucres.final_states import EXIT_CHANNEL_MODELS, NUCLEON_STRENGTH_FUNCTIONS
+
+    raw = getattr(args, "exit_channel_model", None)
+    model = "theta2" if raw is None else str(raw).strip().lower()
+    if model not in EXIT_CHANNEL_MODELS:
+        raise ValueError(f"--exit-channel-model must be one of {', '.join(EXIT_CHANNEL_MODELS)}; "
+                         f"got {raw!r}.")
+    given = {}
+    for key, flag in (("S_p", "--exit-S-p"), ("S_n", "--exit-S-n")):
+        v = getattr(args, f"exit_{key}", None)
+        if v is None:
+            continue
+        v = float(v)
+        if not (math.isfinite(v) and v > 0.0):
+            raise ValueError(f"{flag} must be finite and positive; got {v!r}.")
+        given[key] = v
+    if given and model != "hfsf":
+        raise ValueError(f"--exit-S-p / --exit-S-n apply to --exit-channel-model hfsf only "
+                         f"(it is {model}).")
+    out = {"model": model, "S_p": None, "S_n": None, "S_source": {}}
+    if model != "hfsf":
+        return out
+    source = str(getattr(args, "level_density_source", "hfb") or "hfb")
+    default_ld = (source != "hfb"
+                  or ((bool(getattr(args, "hfb_corrections", False))
+                       or getattr(args, "hfb_correction", None) is not None)
+                      and str(getattr(args, "level_density_jpi", "hfb") or "hfb") == "hfb"
+                      and getattr(args, "spin_cutoff_sigma2", None) is None))
+    table = NUCLEON_STRENGTH_FUNCTIONS.get(source) if default_ld else None
+    for key in ("S_p", "S_n"):
+        if key in given:
+            out[key], out["S_source"][key] = given[key], "--exit-" + key.replace("_", "-")
+        elif table is not None:
+            out[key], out["S_source"][key] = float(table[key]), f"table ({source})"
+    out["table_key"] = source if table is not None else None
+    return out
+
+
+def _exit_channel_model_meta(ecm: dict) -> dict:
+    """Run-metadata record of a non-default --exit-channel-model."""
+    from nucres.final_states import EXIT_L_WINDOW, NUCLEON_STRENGTH_FUNCTIONS
+    out = {"model": ecm["model"], "l_window": EXIT_L_WINDOW,
+           "unitarity_cap": "per (l, s) channel"}
+    if ecm["model"] == "hfsf":
+        out.update(S_p_per_MeV=ecm["S_p"], S_n_per_MeV=ecm["S_n"], S_source=dict(ecm["S_source"]),
+                   strength_function_table=(dict(NUCLEON_STRENGTH_FUNCTIONS[ecm["table_key"]])
+                                            if ecm.get("table_key") else None))
+    return out
+
+
+def _exit_strength_function(ecm: dict, Z_ej: int, M_ej: float, label: str) -> float:
+    """S (MeV^-1) of the hfsf model for one ejectile: protons S_p, neutrons S_n."""
+    A_ej = int(round(float(M_ej)))
+    key = {(1, 1): "S_p", (0, 1): "S_n"}.get((int(Z_ej), A_ej))
+    if key is None:
+        raise ValueError(f"{label}: --exit-channel-model hfsf has nucleon strength functions only "
+                         f"(p, n); the ejectile Z={Z_ej} A={A_ej} is not supported.")
+    S = ecm.get(key)
+    if S is None:
+        raise ValueError(
+            f"{label}: --exit-channel-model hfsf has no default {key} for this level-density "
+            f"treatment (defaults exist for {', '.join(_nucleon_sf_sources())} with their "
+            f"default options); give --exit-{key.replace('_', '-')}.")
+    return float(S)
+
+
+def _nucleon_sf_sources():
+    from nucres.final_states import NUCLEON_STRENGTH_FUNCTIONS
+    return tuple(NUCLEON_STRENGTH_FUNCTIONS)
 
 
 def _gamma_width_scale(args) -> float:
@@ -844,6 +937,9 @@ def _third_channel_models(ch3: dict, args, rx, compound: Tuple[int, int], exit_s
             ejectile=ejectile, gamma2_mean_eV=gamma2, excited_only=ch3["inelastic"],
             label=f"Third channel ({ch3['particle']})")
         info["particle_level_density"] = particle_model.level_density_info
+        if particle_model.exit_channel_model != "theta2":
+            info["exit_channel_model"] = {"model": particle_model.exit_channel_model,
+                                          "strength_function_per_MeV": particle_model.strength_function}
     if ch3["kind"] == "gamma" or ch3.get("lump_gamma"):
         gamma_model = _summed_width_model("gamma", compound[0], compound[1], 0.0, args, rx,
                                           label="Third channel (gamma)")
@@ -875,7 +971,8 @@ def _add_third_channel(resonances, ch3: dict, models, args, generated, opts) -> 
     T = getattr(args, "g3_unitarity_limit", None)
     if T is None:
         T = getattr(args, "unitarity_limit", None)
-    spacing = _spacing_lookup(generated) if T else None
+    needs_D = particle_model is not None and particle_model.needs_spacing
+    spacing = _spacing_lookup(generated, strict=needs_D) if (T or needs_D) else None
     tag = ch3["particle"] or "g"
     out = []
     stats = {"n_ch3_open": 0, "n_ch3_closed": 0, "n_ch3_gamma_below_threshold": 0,
@@ -935,6 +1032,8 @@ def _write_ch3_sidecar(path: Path, reaction: str, ch3: dict, info: dict) -> None
     data = {"reaction": reaction, "format": 1, "rng_stream_salt": _CH3_STREAM_SALT,
             **{k: ch3.get(k) for k in keys},
             "theta2_mean": info.get("theta2_mean"), "gamma2_mean_eV": info.get("gamma2_mean_eV")}
+    if info.get("exit_channel_model"):   # only when not theta2: default sidecars unchanged
+        data["exit_channel_model"] = info["exit_channel_model"]
     with atomic_open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, sort_keys=True, default=str)
 
@@ -1192,17 +1291,29 @@ def _entrance_settings(args, metadata: TemplateMetadata, template_path: Path,
     return out
 
 
-def _spacing_lookup(generated):
-    """Callable res -> D (eV) of the resonance's own J^pi sequence at E_r (inf if unknown)."""
+def _spacing_lookup(generated, strict: bool = False):
+    """
+    Callable res -> D (eV) of the resonance's own J^pi sequence at E_r (inf if
+    unknown). `strict` (widths that scale with D, --exit-channel-model hfsf)
+    raises instead of returning inf: an unknown spacing would give the
+    resonance an infinite or zero exit width.
+    """
     E_grid = generated.rho_energy_MeV
     channel_rho = generated.channel_rho or {}
 
     def spacing_eV(res) -> float:
         rho = channel_rho.get((float(res.J), int(res.parity or 1)))
         if rho is None:
-            return float("inf")
-        r = float(np.interp(res.E_r * 1e-6, E_grid, rho))
-        return 1e6 / r if r > 0.0 else float("inf")
+            D = float("inf")
+        else:
+            r = float(np.interp(res.E_r * 1e-6, E_grid, rho))
+            D = 1e6 / r if r > 0.0 else float("inf")
+        if strict and not math.isfinite(D):
+            raise ValueError(
+                f"--exit-channel-model hfsf needs the level spacing D of the resonance at "
+                f"E_r = {res.E_r * 1e-3:.3f} keV, J^pi = {res.J:g}{'+' if (res.parity or 1) > 0 else '-'}, "
+                f"but the compound level density of that J^pi is zero or unknown there.")
+        return D
     return spacing_eV
 
 
@@ -1277,6 +1388,7 @@ def _parse_template_metadata(lines: List[str]) -> TemplateMetadata:
 
 def build_ratesmc_input(args) -> None:
     gamma_width_scale = _gamma_width_scale(args)   # validated before any work
+    exit_channel_model = _exit_channel_model_settings(args)
     template_path, output_arg, output_dir = _resolve_paths(
         args.template, args.output, args.output_dir
     )
@@ -1376,6 +1488,11 @@ def build_ratesmc_input(args) -> None:
             or ch3["kind"] == "gamma" or ch3.get("lump_gamma")):
         print(f"[warning] --gamma-width-scale {gamma_width_scale:g} has no effect: this run has "
               "no summed-model gamma width (no summed gamma exit, no gamma or lumped-gamma "
+              "third channel).", flush=True)
+    if exit_channel_model["model"] != "theta2" and not (
+            (summed and exit_settings.get("exit_kind") == "particle") or ch3["kind"] == "particle"):
+        print(f"[warning] --exit-channel-model {exit_channel_model['model']} has no effect: this "
+              "run has no summed-model particle width (no summed particle exit, no particle "
               "third channel).", flush=True)
     entrance = _entrance_settings(args, metadata, template_path, s1_val, s2_val,
                                   int(projectile_parity) * int(target_parity))
@@ -1494,7 +1611,9 @@ def build_ratesmc_input(args) -> None:
                                    (Z_val, A_val), template_path)
         final_state_ld = getattr(model, "level_density_info", None)
         rng = np.random.default_rng(None if args.seed is None else [int(args.seed), 1])
-        spacing = _spacing_lookup(generated) if unitarity_limit else None
+        needs_D = getattr(model, "needs_spacing", False)
+        spacing = (_spacing_lookup(generated, strict=needs_D)
+                   if (unitarity_limit or needs_D) else None)
         summed_res = []
         for res in resonances:
             cap = dict(D_eV=spacing(res), unitarity_limit=unitarity_limit) if spacing else {}
@@ -1607,6 +1726,8 @@ def build_ratesmc_input(args) -> None:
             },
             # only when set, so default metadata is unchanged
             **({"gamma_width_scale": gamma_width_scale} if gamma_width_scale != 1.0 else {}),
+            **({"exit_channel_model": _exit_channel_model_meta(exit_channel_model)}
+               if exit_channel_model["model"] != "theta2" else {}),
             "levels_dir": str(args.levels_dir) if getattr(args, "levels_dir", None) is not None else None,
             "continuum_dU": getattr(args, "continuum_dU", 0.1),
             "final_state_level_density": final_state_ld,
@@ -2237,6 +2358,26 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--g3-unitarity-limit", type=float, default=None,
         help="Unitarity cap of the third-channel particle final states (default: --unitarity-limit).",
+    )
+    p.add_argument(
+        "--exit-channel-model", type=lambda v: str(v).strip().lower(),
+        choices=("theta2", "hf", "hfsf"), default="theta2",
+        help="Particle widths of the summed exit and of a particle third channel: 'theta2' "
+             "(default) one channel per final state (lowest l), constant theta^2, cap per "
+             "state; 'hf' every (l, s) channel with l <= l_min + 4, constant theta^2, cap per "
+             "channel; 'hfsf' the same channel sum with a constant nucleon strength function, "
+             "<gamma_c^2> = S gamma_W^2 D_Jpi (see docs/configuration.md). Gamma widths are "
+             "unchanged.",
+    )
+    p.add_argument(
+        "--exit-S-p", dest="exit_S_p", type=float, default=None,
+        help="Proton strength function S_p (MeV^-1) of --exit-channel-model hfsf (default: the "
+             "per-level-density-source table, Pogrebnyak 2013 proton sequences).",
+    )
+    p.add_argument(
+        "--exit-S-n", dest="exit_S_n", type=float, default=None,
+        help="Neutron strength function S_n (MeV^-1) of --exit-channel-model hfsf (default: the "
+             "per-level-density-source table, RIPL-3 S0).",
     )
     p.add_argument(
         "--gamma-width-scale", type=float, default=1.0,

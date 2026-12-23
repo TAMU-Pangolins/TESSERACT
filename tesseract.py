@@ -313,6 +313,14 @@ def _code_provenance(raw: dict, input_path: str, python_exec: str):
             record["gamma_width_scale"] = float(resonance_cfg["gamma_width_scale"])
         except (TypeError, ValueError):   # the builder rejects it; record it as given
             record["gamma_width_scale"] = resonance_cfg["gamma_width_scale"]
+    if "exit_channel_model" in resonance_cfg:   # only when set: default records unchanged
+        record["exit_channel_model"] = str(resonance_cfg["exit_channel_model"]).strip().lower()
+    for key in ("exit_S_p", "exit_S_n"):
+        if key in resonance_cfg:
+            try:
+                record[key] = float(resonance_cfg[key])
+            except (TypeError, ValueError):   # the builder rejects it; record it as given
+                record[key] = resonance_cfg[key]
     if _bool(raw.get("basics", {}).get("require_clean_code"), False) and (
             record["commit"] == "unknown" or record["dirty"] is not False):
         sys.exit(f"[basics] require_clean_code = true, but the code in {_SCRIPT_DIR} is "
@@ -535,6 +543,9 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                               ('int_min_width_ratio', '--int-min-width-ratio'),
                               ('exit_width_model', '--exit-width-model'),
                               ('gamma_width_scale', '--gamma-width-scale'),
+                              ('exit_channel_model', '--exit-channel-model'),
+                              ('exit_S_p', '--exit-S-p'),
+                              ('exit_S_n', '--exit-S-n'),
                               ('levels_dir', '--levels-dir'),
                               ('continuum_dU', '--continuum-dU'),
                               ('target_parity', '--target-parity'),
