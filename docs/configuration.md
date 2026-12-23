@@ -387,7 +387,8 @@ mkdir build && cd build && cmake .. && make
 when it names this mode and removes it otherwise (never inherited). Because
 an unpatched executable ignores the variable and would treat G3 as γ rays, a
 run whose `RatesMC.out` lacks the matching `Channel 3 particle` line fails
-and keeps no `<reaction>.out`; `ratesmc.runs.<j>` records `ch3_particle` and
+and keeps no `<reaction>.out` (its table is moved to `RUN_j/RatesMC.out.rejected`,
+as is one rejected for an ignored explicit `ratesmc_seed`); `ratesmc.runs.<j>` records `ch3_particle` and
 `ch3_applied`. Interfering resonances stop the patched RatesMC in this mode.
 
 ## [integration]

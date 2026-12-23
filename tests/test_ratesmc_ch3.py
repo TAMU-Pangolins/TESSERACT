@@ -173,8 +173,10 @@ class RealRatesMCCh3Test(unittest.TestCase):
         # plus one resonance below it, whose channel 3 is then gamma rays (L3 = 1).
         row = ("3000.000 0.001 0 0 2.5 5.000e+01 5.000e-05 1 5.000e+02 5.000e-04 0 "
                "5.000e+04 5.000e-02 1 0.0 1 0")
-        below = ("2900.000 0.001 0 0 1.5 5.000e-01 5.000e-04 1 3.000e+02 3.000e-04 0 "
-                 "4.000e+00 4.000e-03 1 0.0 1 0")
+        # Its gamma width dominates (G3 = 2 keV against Gamma_p = 30 eV), so reading its
+        # channel 3 as the closed neutron channel would change the rate by about x2.
+        below = ("2900.000 0.001 0 0 1.5 5.000e-01 5.000e-04 1 3.000e+01 3.000e-05 0 "
+                 "2.000e+03 2.000e-03 1 0.0 1 0")
         run_dir = self.root / "out" / REACTION / "RUN_0"
         run_dir.mkdir(parents=True)
         infile = run_dir / f"{REACTION}.in"
