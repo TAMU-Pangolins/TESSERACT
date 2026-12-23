@@ -91,6 +91,8 @@ class Ch3PlumbingTest(unittest.TestCase):
             self.run_step(UNPATCHED)
         run_dir = self.root / "out" / REACTION / "RUN_0"
         self.assertFalse((run_dir / f"{REACTION}.out").exists())
+        self.assertFalse((run_dir / "RatesMC.out").exists())       # moved aside, never read
+        self.assertTrue((run_dir / "RatesMC.out.rejected").exists())
 
     def test_no_particle_mode_never_passes_the_variable(self):
         with mock.patch.dict(os.environ, {"RATESMC_CH3_PARTICLE": "1 1.0 5.0"}):
@@ -151,24 +153,33 @@ class RealRatesMCCh3Test(unittest.TestCase):
         seeded = os.environ.get("RATESMC_SEED_BIN")
         if not seeded or not Path(seeded).is_file():
             self.skipTest("set RATESMC_SEED_BIN to a RatesMC built with ratesmc_seed.patch only")
-        a = _run_binary(Path(seeded).resolve(), SEED_FIXTURE, self.root / "seed", {"RATESMC_SEED": "21"})
-        b = _run_binary(self.binary, SEED_FIXTURE, self.root / "ch3", {"RATESMC_SEED": "21"})
-        for name in ("RatesMC.out", "RatesMC.full", "RatesMC.samp", "RatesMC.latex"):
-            self.assertEqual((a / name).read_bytes(), (b / name).read_bytes(), name)
+        golden = REPO / "tests" / "fixtures" / "truth_v2" / "golden_b838ed8"
+        # tiny (Coulomb exit), a gamma third channel and a neutron spectator
+        for infile in (SEED_FIXTURE, golden / "ap_summed.in", golden / "ag_summed.in"):
+            with self.subTest(input=infile.name):
+                a = _run_binary(Path(seeded).resolve(), infile, self.root / f"seed_{infile.stem}",
+                                {"RATESMC_SEED": "21"})
+                b = _run_binary(self.binary, infile, self.root / f"ch3_{infile.stem}",
+                                {"RATESMC_SEED": "21"})
+                for name in ("RatesMC.out", "RatesMC.full", "RatesMC.samp", "RatesMC.latex"):
+                    self.assertEqual((a / name).read_bytes(), (b / name).read_bytes(), name)
 
     def test_broad_resonance_rate_matches_resonance_sum(self):
         """Item 8: one broad resonance with a neutron third channel, T9 0.3-3, within 1 %."""
         import build_ratesmc_input as builder
 
         # Just above the neutron threshold (2966 keV) with the neutron width dominant,
-        # so the neutron energy dependence matters (about 10 % at T9 = 1.5).
+        # so the neutron energy dependence matters (about 4 % at T9 = 1.5),
+        # plus one resonance below it, whose channel 3 is then gamma rays (L3 = 1).
         row = ("3000.000 0.001 0 0 2.5 5.000e+01 5.000e-05 1 5.000e+02 5.000e-04 0 "
                "5.000e+04 5.000e-02 1 0.0 1 0")
+        below = ("2900.000 0.001 0 0 1.5 5.000e-01 5.000e-04 1 3.000e+02 3.000e-04 0 "
+                 "4.000e+00 4.000e-03 1 0.0 1 0")
         run_dir = self.root / "out" / REACTION / "RUN_0"
         run_dir.mkdir(parents=True)
         infile = run_dir / f"{REACTION}.in"
         with mock.patch("builtins.print"):
-            builder.inject_rows(TEMPLATE, infile, [row], n_random_samples=40)
+            builder.inject_rows(TEMPLATE, infile, [below, row], n_random_samples=40)
         _sidecar(run_dir)
         tesseract.step_run_ratesmc({"reaction": REACTION},
                                    {"output_dir": str(self.root / "out"), "runs": "1", "seed": "8"},
@@ -184,7 +195,7 @@ class RealRatesMCCh3Test(unittest.TestCase):
         np.testing.assert_allclose(rmc, particle.rate(T9), rtol=0.01)
         # Read as gamma rays (an unpatched RatesMC), G3 would change the rate at low T9.
         gamma = ResonanceSum(load_reaction_params(infile), rows, 0.5, 6.0).rate(T9)
-        self.assertGreater(np.max(np.abs(gamma / rmc - 1.0)), 0.05)
+        self.assertGreater(np.max(np.abs(gamma / rmc - 1.0)), 0.03)
 
 
 if __name__ == "__main__":

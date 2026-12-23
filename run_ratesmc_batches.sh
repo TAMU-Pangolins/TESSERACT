@@ -19,6 +19,11 @@
 
 set -euo pipefail
 
+# The inputs built here have no third-channel particle (no --third-channel):
+# never let an inherited RATESMC_CH3_PARTICLE (patches/ratesmc_ch3.patch)
+# reinterpret their G3 column.
+unset RATESMC_CH3_PARTICLE
+
 SCRIPT_DIRECTORY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 resolve_ratesmc_bin() {

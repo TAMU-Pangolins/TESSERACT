@@ -10,6 +10,7 @@ covers the ladder, width and export pipeline end to end.
 import importlib.util
 import json
 import os
+import re
 import tempfile
 import unittest
 from dataclasses import replace
@@ -122,11 +123,13 @@ class SameLadderTest(unittest.TestCase):
         self.assertEqual(sidecar["ratesmc_env"].split()[0], "0")
         rx = load_reaction_params(template)
         q = rx.S_proj_mev * 1e3 - sidecar["S3_keV"]
-        below = on["Ecm"] + q <= 0.0
-        self.assertTrue((on.loc[below, "G3"] == 0).all())      # closed below the n threshold
+        below = on["Ecm"] + q < 0.0
+        # below the n threshold G3 is the gamma width alone (gamma multipolarity)
+        self.assertTrue((on.loc[below, "G3"] > 0).all())
+        self.assertTrue(set(on.loc[below, "L3"]) <= {1, 2})
         self.assertTrue((on.loc[~below, "G3"] > 0).any())
         # DEcm keeps the sampled energy above the third-channel threshold
-        open_rows = on["G3"] > 0
+        open_rows = (on["G3"] > 0) & ~below
         margin = on.loc[open_rows, "Ecm"] + q
         # (DEcm is written to 3 decimals, so allow its rounding)
         self.assertTrue((10.0 * (on.loc[open_rows, "DEcm"] - 5e-4) <= margin).all())
@@ -164,23 +167,32 @@ class SettingsValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "summed"):
             builder._third_channel_settings(SimpleNamespace(reaction="x"), args, None, {}, (0, 0))
 
-    def test_auto_skips_a_particle_that_opens_only_in_the_upper_half(self):
-        # 23Na + a: n opens at 2.966 MeV. Window 0.5-3.5 MeV (mid 2.0): gamma; 0.5-7 (mid 3.75): n.
-        self.assertEqual(self._settings("auto")["kind"], "gamma")
-        ch3 = self._settings("auto", E_max_mev=7.0)
+    def test_auto_follows_the_open_anywhere_rule(self):
+        # 23Na + a: n opens at 2.966 MeV: closed in 0.5-2.9 MeV, open in 0.5-3.5 MeV.
+        self.assertEqual(self._settings("auto", E_max_mev=2.9)["kind"], "gamma")
+        ch3 = self._settings("auto")
         self.assertEqual((ch3["kind"], ch3["particle"]), ("particle", "n"))
         self.assertAlmostEqual(ch3["auto_candidates"]["n"]["threshold_mev"], 2.966117, places=5)
 
-    def test_xrb_targets_get_gamma(self):
-        # 22Mg + a -> 26Si: n opens at 9.87 MeV, inside 0.1-10 MeV but in its upper half.
-        rx = load_reaction_params(REPO / "input/22Mg(a,p)25Al.txt")
-        args = SimpleNamespace(third_channel="auto", exit_width_model="summed", E_min_mev=0.1,
-                               E_max_mev=10.0)
-        ch3 = builder._third_channel_settings(SimpleNamespace(reaction="22Mg(a,p)25Al"), args, rx,
-                                              {"exit_kind": "particle"}, (14, 26))
-        self.assertEqual((ch3["kind"], ch3["mode"]), ("gamma", "native_gamma"))
-        self.assertLess(ch3["auto_candidates"]["n"]["threshold_mev"], 10.0)
-        self.assertFalse(ch3["auto_candidates"]["n"]["open_over_upper_half"])
+    def test_auto_choice_for_the_study_reactions(self):
+        """What auto picks with the studies' 0.1-10 MeV window (plan 1.1)."""
+        expect = {"14O(a,p)17F": None, "18Ne(a,p)21Na": None, "22Mg(a,p)25Al": "n",
+                  "30S(a,p)33Cl": None, "38Ca(a,p)41Sc": None, "22Ne(a,n)25Mg": "p",
+                  "20Ne(a,g)24Mg": "p", "22Ne(a,g)26Mg": "n"}
+        for reaction, particle in expect.items():
+            with self.subTest(reaction=reaction):
+                rx = load_reaction_params(REPO / "input" / f"{reaction}.txt")
+                metadata = SimpleNamespace(reaction=reaction)
+                exit_kind = "gamma" if ",g)" in reaction else "particle"
+                Zc, Ac = rx.Z_proj + rx.Z_targ, 4 + int(re.match(r"\d+", reaction).group())
+                args = SimpleNamespace(third_channel="auto", exit_width_model="summed",
+                                       E_min_mev=0.1, E_max_mev=10.0)
+                ch3 = builder._third_channel_settings(metadata, args, rx, {"exit_kind": exit_kind},
+                                                      (Zc, Ac))
+                if particle is None:
+                    self.assertEqual(ch3["kind"], "gamma")
+                else:
+                    self.assertEqual((ch3["kind"], ch3["particle"]), ("particle", particle))
 
     def test_projectile_as_third_channel_is_inelastic_scattering(self):
         ch3 = self._settings("a")
@@ -219,12 +231,12 @@ class ParticleThirdChannelTest(unittest.TestCase):
 
     def test_closed_below_threshold_and_exact_draw_on_the_salted_stream(self):
         model = _particle_model()
-        res = [_resonance(-4000.0), _resonance(1000.0), _resonance(-3652.0004)]
+        res = [_resonance(-4000.0), _resonance(1000.0), _resonance(-3652.0003)]
         out, stats = builder._add_third_channel(res, self.CH3, (model, None, {}), self.ARGS,
                                                 None, self.OPTS)
         self.assertIsNone(out[0].Gamma_3)
-        self.assertIsNone(out[2].Gamma_3)      # opens 0.4 eV above E_r: closed as written
-        self.assertEqual(stats["n_ch3_closed"], 2)
+        self.assertIsNone(out[2].Gamma_3)      # exactly at the threshold as written
+        self.assertEqual((stats["n_ch3_closed"], stats["n_ch3_at_threshold"]), (1, 1))
         rng = np.random.default_rng([5, builder._CH3_STREAM_SALT])
         expect = model.exit_width(1.0, 2.0, 1, rng)
         self.assertEqual(out[1].Gamma_3, expect.Gamma_eV)
@@ -255,7 +267,7 @@ class ParticleThirdChannelTest(unittest.TestCase):
         expect = min(2e2 * 1e-2, cap) + min(2e2 * 1e-4, cap) + 4 * min(2e2 * 1e-2, cap)
         self.assertAlmostEqual(np.mean([r.Gamma_3 for r in out]) / expect, 1.0, delta=0.03)
 
-    def test_lumped_gamma_is_added_and_dropped_with_a_closed_particle(self):
+    def test_lumped_gamma_is_added_and_alone_below_the_particle_threshold(self):
         particle = _particle_model()
         gamma = SimpleNamespace(exit_width=lambda E, J, pi, rng: SimpleNamespace(
             Gamma_eV=0.25, L=1, n_open=1))
@@ -264,7 +276,8 @@ class ParticleThirdChannelTest(unittest.TestCase):
                                             (particle, gamma, {}), self.ARGS, None, self.OPTS)
         rng = np.random.default_rng([5, builder._CH3_STREAM_SALT])
         self.assertAlmostEqual(out[0].Gamma_3, particle.exit_width(1.0, 2.0, 1, rng).Gamma_eV + 0.25)
-        self.assertIsNone(out[1].Gamma_3)
+        self.assertEqual(out[0].channel3, "p")
+        self.assertEqual((out[1].Gamma_3, out[1].L3, out[1].channel3), (0.25, 1, "g"))
 
 
 class GammaThirdChannelTest(unittest.TestCase):
@@ -375,9 +388,19 @@ class ResonanceSumThirdChannelTest(unittest.TestCase):
         threshold = self.rx.ch3_S_mev - self.rx.S_proj_mev        # 2.966 MeV
         self.assertEqual(float(self.rs.sigma_channel(2, np.array([threshold - 0.01]))[0]), 0.0)
         self.assertGreater(float(self.rs.sigma_channel(2, np.array([threshold + 0.05]))[0]), 0.0)
-        bad = replace(self.row, E_r=2.9)
-        with self.assertRaisesRegex(ValueError, "closed"):
-            ResonanceSum(self.rx, [bad], 2.0, 4.0, npts=40).sigma_channel(2, np.array([3.0]))
+
+    def test_resonance_below_the_threshold_has_a_gamma_third_channel(self):
+        below = replace(self.row, E_r=2.9, G2=2.0, L2=1)
+        rs = ResonanceSum(self.rx, [below], 2.0, 4.0, npts=40)
+        E = np.array([2.85, 3.05])                               # one point above the n threshold
+        ratio = rs.sigma_channel(2, E) / rs.sigma_channel(1, E)
+        G2 = 2.0 * ((self.rx.S_proj_mev + E) / (self.rx.S_proj_mev + 2.9)) ** 3
+        offset = 10.091926 - 8.271291
+        logP = make_log_penetrability_interp(0, 1, 12, 1.008, 4.003 + 22.990 - 1.008, r0=1.25,
+                                             Emin_mev=0.9 * (2.85 + offset),
+                                             Emax_mev=1.1 * (3.05 + offset), npts=400)
+        G1 = self.row.G1 * np.exp(logP(E + offset) - logP(2.9 + offset))
+        np.testing.assert_allclose(ratio, G2 / G1, rtol=2e-3)
 
     def test_gamma_third_channel_is_unchanged_without_the_particle(self):
         plain = ResonanceSum(_rx(), [self.row], 2.0, 4.0, npts=40)
@@ -408,7 +431,29 @@ class ResonanceSumThirdChannelTest(unittest.TestCase):
         self.assertAlmostEqual(rx.ch3_S_mev, 13.058043)
 
 
+class RebuildTest(unittest.TestCase):
+    def test_stale_sidecar_is_removed_and_upper_limits_are_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "x.in"
+            _build("ap_summed", out, "--third-channel", "auto")
+            self.assertTrue(out.with_name("x.ch3.json").exists())
+            _build("ap_summed", out)
+            self.assertFalse(out.with_name("x.ch3.json").exists())
+            with self.assertRaisesRegex(ValueError, "keep-upper-limits"):
+                _build("ap_na23_summed", Path(d) / "y.in", "--third-channel", "n",
+                       "--g3-theta2-mean", "0.0045", "--keep-upper-limits")
+
+
 class TesseractPlumbingTest(unittest.TestCase):
+    def test_gamma_exit_needs_an_explicit_theta2(self):
+        self.assertEqual(tesseract._third_channel_args({"third_channel": "auto"}, "0.0045",
+                                                       "22Ne(a,g)26Mg"), ["--third-channel", "auto"])
+        self.assertEqual(tesseract._third_channel_args(
+            {"third_channel": "auto", "g3_theta2_mean": "0.01"}, "0.0045", "22Ne(a,g)26Mg"),
+            ["--third-channel", "auto", "--g3-theta2-mean", "0.01"])
+        self.assertEqual(tesseract._third_channel_args({"third_channel": "auto"}, "0.0045",
+                                                       "22Ne(a,n)25Mg")[-1], "0.0045")
+
     def test_third_channel_arguments(self):
         self.assertEqual(tesseract._third_channel_args({}, "0.0045"), [])
         self.assertEqual(tesseract._third_channel_args({"third_channel": "none"}, "0.0045"), [])

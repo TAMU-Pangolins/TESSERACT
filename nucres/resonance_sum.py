@@ -17,9 +17,11 @@ with omega = (2J+1)/((2j_p+1)(2j_t+1)) and
 * gamma channel:
              Gamma_i(E) = Gamma_i(E_r) [(S_proj + E - E_xf)/(S_proj + E_r - E_xf)]^(2L+1)
 * particle third channel (patched RatesMC, RATESMC_CH3_PARTICLE; the
-  reaction's ch3_* fields, read from the <reaction>.ch3.json sidecar):
+  reaction's ch3_* fields, read from the <reaction>.ch3.json sidecar), for a
+  resonance with E_r + S_proj - S_3 > 0:
              Gamma_2(E) = Gamma_2(E_r) P_l2(E_3) / P_l2(E_3,r),
-             E_3 = E + S_proj - S_3, with that particle's charge and mass
+             E_3 = E + S_proj - S_3, with that particle's charge and mass;
+  below that threshold channel 2 of the resonance is gamma rays, as above
 
 Masses (in u), spins and R0 are taken from the RatesMC input exactly as
 RatesMC reads them, so the "true" cross section and the RatesMC "true" rate
@@ -257,7 +259,8 @@ class ResonanceSum:
         so that the MeV region is sampled as finely as the threshold region.
         """
         rx = self.reaction
-        reference = [self.E_min] + [row.E_r for row in self.rows if row.G2 > 0.0]
+        reference = [self.E_min] + [row.E_r for row in self.rows
+                                    if row.G2 > 0.0 and row.E_r + self.offset3 > 0.0]
         lo = max(0.5 * (min(reference) + self.offset3), 1e-6)
         hi = max(max(self.E_max * 1.5, 10.0) + self.offset3, lo * 1.01)
         first_power = int(np.floor(np.log10(lo))) + 1
@@ -293,16 +296,15 @@ class ResonanceSum:
         E = np.asarray(E, dtype=float)
         if G <= 0.0:
             return np.full_like(E, -np.inf)
-        if channel == 2 and self.ch3_particle:
-            if E_r + self.offset3 <= 0.0:
-                raise ValueError("Nonzero third-channel width referenced at a closed channel energy.")
+        if channel == 2 and self.ch3_particle and E_r + self.offset3 > 0.0:
             logP = self._ch3_log(L)
             E3 = E + self.offset3
             with np.errstate(divide="ignore"):
                 return np.where(E3 > 0.0, np.log(G) + logP(E3) - float(logP(E_r + self.offset3)),
                                 -np.inf)
         exf = Exf if channel == 1 else 0.0
-        if channel == rx.gamma_channel - 1:
+        # Below the particle threshold the patched RatesMC's channel 3 is gamma rays.
+        if channel == rx.gamma_channel - 1 or (channel == 2 and self.ch3_particle):
             num = rx.S_proj_mev + E - exf
             den = rx.S_proj_mev + E_r - exf
             if den <= 0.0:

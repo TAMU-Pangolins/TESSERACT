@@ -76,10 +76,10 @@ template's Resonant Contribution table, once per run.
 | `exit_width_model` | `ground-state` | `summed` (explicit opt-in): the exit width is the sum of one Porter-Thomas draw per open final state (discrete levels, then the HFB continuum); RatesMC gets the sum with the l/L and E_xf of the largest contribution. `ground-state`: one width to the ground state (or to `final_spin`/`final_parity`). Resonances with no open final state are dropped. |
 | `levels_dir` | `$TALYS_LEVELS`, else `structure/levels/final` next to `talys` on `PATH` | TALYS/RIPL discrete-level files, needed by the summed model. Levels are used up to the level where the scheme is complete (`n_high` in the RIPL `.cor` file, else the last level from the ground state with measured J^pi). |
 | `continuum_dU` | `0.1` | Bin width (MeV) of the HFB continuum of final states (summed model). |
-| `third_channel` | `none` | Third decay channel, RatesMC's G3 column (see "Third decay channel" below). `none`: no third channel; the generated `.in` files are byte-identical to those of commit b838ed8. `auto`: among the competing particles (n, p or α other than the projectile and ejectile) whose threshold lies in the lower half of [`E_min_mev`, `E_max_mev`], so that they are open over most of the window, the one with the largest s-wave penetrability at `E_max_mev`; with none, γ decay for a particle exit and no third channel for a γ exit. A particle opening only near `E_max_mev` (neutrons at 9.1–9.9 MeV for ²²Mg, ²⁶Si and ³⁸Ca + α) is not chosen, since the γ width lumped into it would be lost below its threshold; the XRB (α,p) targets therefore get γ. `gamma`, `p`, `n`, `a`: that channel; the projectile itself (e.g. `a` for an α-induced reaction) means inelastic scattering to excited states of the target. Needs `exit_width_model = summed`. A particle third channel of a particle exit (e.g. neutrons in ²³Na(α,p)) needs RatesMC built with `patches/ratesmc_ch3.patch` ([ratesmc]). |
-| `g3_theta2_mean` | `mean_o` | Mean θ² of a particle third channel per final state, times its own Wigner limit ħ²/(μR²) (the `mean_o` convention of the exit channel). |
+| `third_channel` | `none` | Third decay channel, RatesMC's G3 column (see "Third decay channel" below). `none`: no third channel; the generated `.in` files are byte-identical to those of commit b838ed8. `auto`: the competing particle (n, p or α other than the projectile and ejectile) open anywhere in the window, i.e. at `E_max_mev`, with the largest s-wave penetrability there; with none, γ decay for a particle exit and no third channel for a γ exit. With `E_max_mev = 10`: protons for ²²Ne, ²⁵Mg, ²⁶Mg and ¹⁸O(α,n) (thresholds 3.53, 1.21, 2.87, 5.60 MeV); neutrons for ²²Mg and ²⁶Si(α,p) (9.87, 9.69 MeV), which then need the patched RatesMC; γ for ¹⁴O, ¹⁸Ne, ³⁰S, ³⁴Ar and ³⁸Ca(α,p) (neutrons at 14.1, 11.2, 10.3, 10.9, 12.0 MeV). Below a particle's threshold each resonance keeps γ competition (see below). `gamma` keeps any reaction native. `gamma`, `p`, `n`, `a`: that channel; the projectile itself (e.g. `a` for an α-induced reaction) means inelastic scattering to excited states of the target. Needs `exit_width_model = summed`. A particle third channel of a particle exit (e.g. neutrons in ²³Na(α,p)) needs RatesMC built with `patches/ratesmc_ch3.patch` ([ratesmc]). |
+| `g3_theta2_mean` | `mean_o` (particle exits); required for γ exits | Mean θ² of a particle third channel per final state, times its own Wigner limit ħ²/(μR²) (the `mean_o` convention of the exit channel). For a γ exit `mean_o` is not a particle θ², so a spectator particle needs this key. |
 | `g3_unitarity_limit` | `unitarity_limit` | Unitarity cap of each third-channel particle final state. |
-| `g3_lump_gamma` | `true` | With a particle third channel of a particle exit, add the γ width to G3 (RatesMC has three channels only); it then follows the particle's energy dependence and is dropped below the particle's threshold. |
+| `g3_lump_gamma` | `true` | With a particle third channel of a particle exit, add the γ width to G3 (RatesMC has three channels only); above the particle's threshold it follows the particle's energy dependence, below it G3 is the γ width alone with γ energy dependence. |
 | `truth_model_version` | unset | Label of the truth preset (e.g. `2`), recorded in the provenance of every run with `third_channel`. A label only: it switches nothing, every key it stands for must be set explicitly. |
 | `auto_l2` | `true` | Ground-state model: lowest exit l (particle) or multipolarity (gamma) allowed by the resonance, ejectile and final-state J^pi; resonances that cannot decay are dropped. `false` uses the fixed `l2` (ground-state model only; the summed model needs it `true`). |
 | `l2`, `l3` | `1`, `0` | Fixed exit l (with `auto_l2 = false`) and spectator l. |
@@ -267,7 +267,7 @@ How RatesMC is told depends on the reaction:
 | --- | --- | --- |
 | (α,p) or (α,n), template "Gamma-ray channel number" 3 | γ | native |
 | (α,γ), channel number 2 | particle | native: the header's exit particle is the spectator; its lines (`Zexitparticle`, `Aexitparticle`, `Jexitparticle`, exit separation energy) are rewritten in the `.in` when they name another particle, and used as they are when they name this one |
-| (α,p) or (α,n), channel number 3 | the other particle, plus the γ width (`g3_lump_gamma`) | patched RatesMC, `RATESMC_CH3_PARTICLE` |
+| (α,p) or (α,n), channel number 3 | the other particle plus the γ width (`g3_lump_gamma`) for resonances above that particle's threshold, the γ width alone below it | patched RatesMC, `RATESMC_CH3_PARTICLE` |
 
 Each run with a third channel gets `RUN_j/<reaction>.ch3.json` (what G3 is,
 Z₃, M₃, S₃, the mode and the `RATESMC_CH3_PARTICLE` value), which [ratesmc]
@@ -281,8 +281,14 @@ them.
 Approximations: RatesMC's third channel has no excitation energy, so a summed
 particle G3 carries the ground-state energy dependence of the residual (it
 matters only for numerically integrated resonances), and a lumped γ width
-takes the particle's energy dependence. Interfering resonances cannot be
-combined with a particle third channel.
+takes the particle's energy dependence (just above a threshold this inflates
+it in the high-energy tail of a numerically integrated resonance). The type
+of a resonance's channel 3 (particle or γ) is fixed by its own E_r, so the
+tail of a resonance just above the threshold loses its γ width below the
+threshold, and that of one just below it gains no particle width above it.
+A resonance exactly at the threshold as written gets G3 = 0. Interfering
+resonances and `--keep-upper-limits` cannot be combined with a particle
+third channel.
 
 The template's upper-limit resonances (every *Upper Limits of Resonances*
 section) are removed from the generated inputs, since TESSERACT treats its
@@ -360,9 +366,11 @@ Upstream RatesMC's third channel is γ rays (channel number 3) or the
 header's exit particle (channel number 2). `patches/ratesmc_ch3.patch`,
 applied after `ratesmc_seed.patch`, adds a particle of its own: with
 `RATESMC_CH3_PARTICLE = "Z3 M3 S3"` (charge, mass in u, separation energy in
-keV) and channel number 3, the G3 width scales with that particle's
-penetration factor P_L3(E + S_entrance − S3), its own residual and channel
-radius, to the residual's ground state. RatesMC then writes
+keV) and channel number 3, the G3 width of each resonance with
+E_r + S_entrance − S3 > 0 scales with that particle's penetration factor
+P_L3(E + S_entrance − S3), its own residual and channel radius, to the
+residual's ground state; for a resonance below that threshold channel 3
+stays γ rays, as upstream. RatesMC then writes
 `Channel 3 particle: Z=… M=… u S=… keV (RATESMC_CH3_PARTICLE)` after line 2
 of `RatesMC.out`. Without the variable the output is bit-identical to the
 seeded build. Build it with

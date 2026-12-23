@@ -401,20 +401,27 @@ def compute_gamma(rxn, mean_i: float, mean_o: float):
 # ─────────────────────────────────────────────────────────────────────────────
 # Step 1 — [resonance]
 # ─────────────────────────────────────────────────────────────────────────────
-def _third_channel_args(resonance: dict, mean_o) -> list:
+def _third_channel_args(resonance: dict, mean_o, reaction: str = "") -> list:
     """
     build_ratesmc_input.py arguments of the third decay channel (RatesMC G3).
 
     third_channel = none (default) adds nothing. Otherwise the particle
     third channel's mean theta^2 is g3_theta2_mean, by default mean_o (the
-    exit channel's convention); g3_unitarity_limit defaults to
-    unitarity_limit and g3_lump_gamma to true.
+    exit channel's theta^2 convention) for a particle exit; for a gamma exit
+    mean_o is not a particle theta^2, so g3_theta2_mean must be given (the
+    builder refuses a spectator particle without it). g3_unitarity_limit
+    defaults to unitarity_limit and g3_lump_gamma to true.
     """
     choice = str(resonance.get('third_channel', 'none')).strip().lower()
     if choice == 'none':
         return []
-    args = ["--third-channel", choice,
-            "--g3-theta2-mean", str(resonance.get('g3_theta2_mean', mean_o))]
+    args = ["--third-channel", choice]
+    match = re.search(r",\s*([^)]+?)\s*\)", reaction)
+    gamma_exit = bool(match) and match.group(1).lower() in ("g", "gamma")
+    if 'g3_theta2_mean' in resonance:
+        args.extend(["--g3-theta2-mean", str(resonance['g3_theta2_mean'])])
+    elif not gamma_exit:
+        args.extend(["--g3-theta2-mean", str(mean_o)])
     if 'g3_unitarity_limit' in resonance:
         args.extend(["--g3-unitarity-limit", resonance['g3_unitarity_limit']])
     if not _bool(resonance.get('g3_lump_gamma'), True):
@@ -562,7 +569,7 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
                 cmd.append("--no-sample-J")
             if not _bool(resonance.get('auto_l1'), True):
                 cmd.append("--no-auto-l1")
-            cmd.extend(_third_channel_args(resonance, mean_o))
+            cmd.extend(_third_channel_args(resonance, mean_o, reaction))
 
             print(f"[resonance] RUN_{j} ...", flush=True)
             result = subprocess.run(cmd)
@@ -780,6 +787,12 @@ def _ratesmc_header_ch3(path: Path):
     return None
 
 
+def _reject_rates_table(path: Path) -> None:
+    """Move a rejected RatesMC.out aside (to RatesMC.out.rejected), so no reader takes it as a truth rate."""
+    if path.exists():
+        path.replace(path.with_name(path.name + ".rejected"))
+
+
 def _ch3_applied(expected: str, header) -> bool:
     """Whether the RatesMC.out header's channel-3 particle is the one requested."""
     if header is None:
@@ -939,6 +952,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                       f"{ch3_particle!r} for RUN_{j} (no matching 'Channel 3 particle' line in "
                       "RatesMC.out); build RatesMC with patches/ratesmc_ch3.patch.", flush=True)
                 ch3_rejected_runs.append(j)
+                _reject_rates_table(rates_out)
                 _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
                                   {"status": "RatesMC ignored RATESMC_CH3_PARTICLE",
                                    "returncode": result.returncode,
@@ -954,6 +968,7 @@ def step_run_ratesmc(basics: dict, resonance: dict, ratesmc: dict,
                 # An explicit seed was asked for: keep no unseeded table that a
                 # later invocation would accept.
                 unseeded_runs.append(j)
+                _reject_rates_table(rates_out)
                 _merge_stage_data(reaction, output_dir, "ratesmc", j, ratesmc_common,
                                   {"status": "RatesMC ignored the requested seed",
                                    "returncode": result.returncode,

@@ -656,14 +656,10 @@ def _third_channel_settings(metadata: TemplateMetadata, args, rx, exit_settings:
     gamma: gamma decay of the compound nucleus (particle exits only).
     p, n, a: that particle, summed over the final states of its residual;
       the projectile itself means inelastic scattering to excited states of
-      the target. auto: among the competing particles (n, p or a, other than
-      the projectile and the ejectile) whose threshold lies in the lower half
-      of [--E-min-mev, --E-max-mev], so that they are open over most of the
-      window, the one with the largest s-wave penetrability at --E-max-mev;
-      with none, gamma for a particle exit and no third channel for a gamma
-      exit. (A particle opening only near E_max would take the lumped gamma
-      width with it below its threshold, e.g. neutrons at 9.1-9.9 MeV in
-      22Mg, 26Si and 38Ca + alpha.)
+      the target. auto (plan 1.1): the competing particle (n, p or a, other
+      than the projectile and the ejectile) open anywhere in the window, i.e.
+      at --E-max-mev, with the largest s-wave penetrability there; with none,
+      gamma for a particle exit and no third channel for a gamma exit.
 
     RatesMC modes: a gamma third channel of a particle exit is native
     (template "Gamma-ray channel number" 3); a particle third channel of a
@@ -673,7 +669,9 @@ def _third_channel_settings(metadata: TemplateMetadata, args, rx, exit_settings:
     patched RatesMC (patches/ratesmc_ch3.patch), told through
     RATESMC_CH3_PARTICLE = "Z3 M3 S3_keV" (written to the sidecar). There,
     the gamma width is lumped into G3 (--g3-lump-gamma) with the particle's
-    energy dependence, since RatesMC has three channels only.
+    energy dependence, since RatesMC has three channels only; below the
+    particle's threshold a resonance's G3 is the gamma width alone, with
+    gamma scaling (the patched RatesMC decides per resonance).
 
     Separation energies and masses of a third-channel particle are AME2020
     values (masses in u, residual = compound - particle with the template's
@@ -727,13 +725,11 @@ def _third_channel_settings(metadata: TemplateMetadata, args, rx, exit_settings:
         out["S_width_mev"] = S_width if S_width is not None else out["S3_keV"] * 1e-3
         return out
 
-    E_mid = 0.5 * (float(args.E_min_mev) + float(args.E_max_mev))
-
     def open_P0(info: dict) -> float:
-        """s-wave penetrability at E_max if open over the upper half of the window, else 0."""
+        """s-wave penetrability at E_max if the channel is open there, else 0."""
         threshold = (info["S3_keV"] - S_proj_keV) * 1e-3
         E = float(args.E_max_mev) - threshold
-        if E <= 0.0 or threshold > E_mid:
+        if E <= 0.0:
             return 0.0
         M_res = rx.M_proj + rx.M_targ - info["M3_u"]
         return float(penetrability_P_l_mev(0, info["Z3"], info["Z_res"], info["M3_u"], M_res,
@@ -753,8 +749,7 @@ def _third_channel_settings(metadata: TemplateMetadata, args, rx, exit_settings:
             info = particle(sym)
             P0 = open_P0(info)
             auto[sym] = {"S3_keV": info["S3_keV"], "P0_at_E_max": P0,
-                         "threshold_mev": (info["S3_keV"] - S_proj_keV) * 1e-3,
-                         "open_over_upper_half": P0 > 0.0}
+                         "threshold_mev": (info["S3_keV"] - S_proj_keV) * 1e-3}
             if P0 > 0.0 and (best is None or P0 > best[0]):
                 best = (P0, info)
         if best is not None:
@@ -848,11 +843,18 @@ def _add_third_channel(resonances, ch3: dict, models, args, generated, opts) -> 
     [seed, _CH3_STREAM_SALT] in ladder order: per resonance the particle
     final states, then (lumped or gamma channel) the gamma final states.
 
-    A particle channel closed at E_r (ground state, or the first excited
-    state for inelastic scattering, also at E_r as written to `ecm_decimals`)
-    gets Gamma_3 = 0, lumped gamma included. L3 is the l (or gamma
-    multipolarity) of the largest particle (gamma) contribution; rows with
-    Gamma_3 = 0 keep L3 unset (the template default).
+    Whether the particle is open is decided at E_r as written (to
+    `ecm_decimals`), where RatesMC decides it: E_r + S_proj - S_3 > 0 (S_3
+    of the first excited state for inelastic scattering). With the gamma
+    width lumped in (patched RatesMC), channel 3 of a resonance below the
+    particle's threshold is gamma rays alone, Gamma_3 = Gamma_gamma with
+    gamma scaling: the patched RatesMC and ResonanceSum switch per
+    resonance on the same test. A native spectator (gamma exit) has
+    Gamma_3 = 0 below its threshold. A resonance exactly at the threshold as
+    written (channel energy 0 keV) gets Gamma_3 = 0, since the two codes'
+    rounding could disagree there. L3 is the l (or gamma multipolarity) of
+    the largest particle (gamma) contribution; rows with Gamma_3 = 0 keep L3
+    unset (the template default).
     """
     particle_model, gamma_model, _ = models
     rng = np.random.default_rng(None if args.seed is None else [int(args.seed), _CH3_STREAM_SALT])
@@ -862,18 +864,31 @@ def _add_third_channel(resonances, ch3: dict, models, args, generated, opts) -> 
     spacing = _spacing_lookup(generated) if T else None
     tag = ch3["particle"] or "g"
     out = []
-    stats = {"n_ch3_open": 0, "n_ch3_closed": 0, "n_ch3_zero": 0, "n_ch3_final_states": 0}
+    stats = {"n_ch3_open": 0, "n_ch3_closed": 0, "n_ch3_gamma_below_threshold": 0,
+             "n_ch3_at_threshold": 0, "n_ch3_zero": 0, "n_ch3_final_states": 0}
     for res in resonances:
         E = res.E_r * 1e-6
         pi = res.parity or 1
-        G, L = 0.0, None
+        G, L, label = 0.0, None, tag
         if ch3["kind"] == "particle":
-            q = ch3["ch3_q_keV"]
-            is_open = (res.E_r * 1e-3 + q > 0.0
-                       and round(res.E_r * 1e-3, opts.ecm_decimals) + q > 0.0)
-            if not is_open:
-                stats["n_ch3_closed"] += 1
+            E3_written = round(round(res.E_r * 1e-3, opts.ecm_decimals) + ch3["ch3_q_keV"], 6)
+            if abs(E3_written) < 0.5 * 10.0 ** -opts.ecm_decimals:
+                stats["n_ch3_at_threshold"] += 1
                 out.append(res)
+                continue
+            if E3_written < 0.0:
+                if gamma_model is None:
+                    stats["n_ch3_closed"] += 1
+                    out.append(res)
+                    continue
+                gw = gamma_model.exit_width(E, res.J, pi, rng)
+                stats["n_ch3_gamma_below_threshold"] += 1
+                stats["n_ch3_final_states"] += gw.n_open
+                if gw.Gamma_eV > 0.0:
+                    out.append(replace(res, Gamma_3=gw.Gamma_eV, L3=gw.L, channel3="g"))
+                else:
+                    stats["n_ch3_zero"] += 1
+                    out.append(res)
                 continue
             cap = dict(D_eV=spacing(res), unitarity_limit=T) if spacing else {}
             pw = particle_model.exit_width(E, res.J, pi, rng, **cap)
@@ -891,7 +906,7 @@ def _add_third_channel(resonances, ch3: dict, models, args, generated, opts) -> 
             stats["n_ch3_final_states"] += gw.n_open
         stats["n_ch3_open"] += 1
         if G > 0.0:
-            out.append(replace(res, Gamma_3=G, L3=L, channel3=tag))
+            out.append(replace(res, Gamma_3=G, L3=L, channel3=label))
         else:
             stats["n_ch3_zero"] += 1
             out.append(res)
@@ -1338,6 +1353,9 @@ def build_ratesmc_input(args) -> None:
         from extract_resonance_data import load_reaction_params
         ch3 = _third_channel_settings(metadata, args, load_reaction_params(template_path),
                                       exit_settings, (Z_val, A_val))
+        if ch3["mode"] == "ratesmc_ch3_particle" and getattr(args, "keep_upper_limits", False):
+            raise ValueError("--keep-upper-limits cannot be combined with a particle third "
+                             "channel: the template's upper-limit G3 widths are gamma widths.")
     entrance = _entrance_settings(args, metadata, template_path, s1_val, s2_val,
                                   int(projectile_parity) * int(target_parity))
     entrance_l_values = entrance.pop("_l_values")
@@ -1642,6 +1660,9 @@ def build_ratesmc_input(args) -> None:
     with atomic_open(meta_path, "w", encoding="utf-8") as fh:
         json.dump(implicit_meta, fh, indent=2, sort_keys=True, default=str)
     print(f"Wrote implicit-value metadata to {meta_path}")
+    stale = output_path.with_name(output_path.stem + ".ch3.json")
+    if ch3["kind"] is None and stale.exists():
+        stale.unlink()   # a sidecar from an earlier build with a third channel
     if ch3["kind"] is not None:
         sidecar = output_path.with_name(output_path.stem + ".ch3.json")
         _write_ch3_sidecar(sidecar, reaction_line, ch3, ch3_info)
@@ -2176,8 +2197,8 @@ def parse_args() -> argparse.Namespace:
         default="none",
         help=(
             "Third decay channel (RatesMC G3): none (default; output unchanged), auto (the "
-            "competing particle with its threshold in the lower half of the energy window and "
-            "the largest s-wave penetrability at --E-max-mev, else gamma for a particle exit), "
+            "competing particle open at --E-max-mev with the largest s-wave penetrability "
+            "there, else gamma for a particle exit), "
             "gamma, or a particle p, n, a (the projectile "
             "itself: inelastic scattering to excited target states). Needs "
             "--exit-width-model summed. A particle third channel of a particle exit needs "
