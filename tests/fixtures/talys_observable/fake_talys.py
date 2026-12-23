@@ -14,7 +14,10 @@ FAKE_TALYS_KILL=<path> does so once, while <path> exists, and removes it.
 FAKE_TALYS_KILL_ASTRO=1 kills only the astro y (rate) runs;
 FAKE_TALYS_KILL_AFTER=<counter file>:<n> kills every run after the n-th.
 FAKE_TALYS_SEGV_RV=<x> crashes with SIGSEGV when rvadjust a > x (a crash that
-depends on the parameters). FAKE_TALYS_FAIL=1 exits 1 on every run.
+depends on the parameters). FAKE_TALYS_SEGV_AFTER=<counter file>:<n> crashes
+with SIGSEGV on every run after the n-th (a host that breaks mid-fit).
+FAKE_TALYS_FAIL=1 exits 1 on every run. FAKE_TALYS_NO_RATE=1 writes no
+astrorate.p (a rate run that fails).
 """
 import math
 import os
@@ -35,14 +38,16 @@ if kill == 'always' or (kill and os.path.exists(kill)):
     die()
 if os.environ.get('FAKE_TALYS_KILL_ASTRO') == '1' and 'astro   y' in lines:
     die()
-after = os.environ.get('FAKE_TALYS_KILL_AFTER')
-if after:
-    counter, limit = after.rsplit(':', 1)
-    count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
-    with open(counter, 'w') as fh:
-        fh.write(str(count))
-    if count > int(limit):
-        die()
+for variable, signum in (('FAKE_TALYS_KILL_AFTER', signal.SIGTERM),
+                         ('FAKE_TALYS_SEGV_AFTER', signal.SIGSEGV)):
+    after = os.environ.get(variable)
+    if after:
+        counter, limit = after.rsplit(':', 1)
+        count = int(open(counter).read()) + 1 if os.path.exists(counter) else 1
+        with open(counter, 'w') as fh:
+            fh.write(str(count))
+        if count > int(limit):
+            die(signum)
 segv = os.environ.get('FAKE_TALYS_SEGV_RV')
 if segv:
     for line in lines:
@@ -100,7 +105,7 @@ if os.environ.get('FAKE_TALYS_NO_BINARY') != '1' and filetotal and not astro:
             row = [1e-3 * binary(e), 0.0, binary(e), 0.0, 0.0, 0.0, 0.0]
             fh.write(f'{e:12.5E}' + ''.join(f'{v:12.5E}' for v in row) + '\n')
 
-if values.get('astro') == 'y':
+if values.get('astro') == 'y' and os.environ.get('FAKE_TALYS_NO_RATE') != '1':
     grid = [0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5,
             0.6, 0.7, 0.8, 0.9, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
     with open('astrorate.p', 'w') as fh:

@@ -11,6 +11,7 @@ and any failure raises.
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import socket
@@ -24,6 +25,20 @@ import numpy as np
 
 class OutputWriteError(OSError):
     """An output file could not be written completely."""
+
+
+# errno values that report a failure of the host or its file systems, never
+# of the inputs or the parameters: an NFS server or disk that stopped
+# answering (EIO, ESTALE), a node out of memory or processes (ENOMEM, and
+# EAGAIN from fork), a full system file table (ENFILE). Disk full (ENOSPC,
+# EDQUOT) is left out: it lasts until someone frees space, so a retry would
+# only fail again later.
+ENVIRONMENT_ERRNOS = frozenset({errno.EIO, errno.ESTALE, errno.ENOMEM, errno.EAGAIN, errno.ENFILE})
+
+
+def is_environment_error(exc: BaseException) -> bool:
+    """True if *exc* is an OSError whose errno is in ENVIRONMENT_ERRNOS."""
+    return isinstance(exc, OSError) and exc.errno in ENVIRONMENT_ERRNOS
 
 
 def _fsync_dir(directory: Path) -> None:

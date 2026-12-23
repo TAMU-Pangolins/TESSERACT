@@ -521,7 +521,55 @@ job_machine_attrs_history_length = 4
 ```
 
 Never use a bare `on_exit_remove = ExitCode =!= 75`: on a host that keeps
-killing TALYS it requeues for ever. `talys_opt_with_unc.py --debug-talys`
+killing TALYS it requeues for ever.
+
+A host or file-system failure is treated like a kill (retried after 10 s,
+60 s and 300 s, then exit 75), never scored as a failed point:
+
+- TALYS cannot be started with EIO, ESTALE, ENOMEM, EAGAIN or ENFILE, or
+  with ENOENT, EACCES, ENOEXEC or ETXTBSY when `talys` was on `PATH` when the
+  fit started (an NFS fault, 2026-12-18: `[Errno 5] Input/output error:
+  'talys'`). If `talys` was never found, the points fail as before.
+- An EIO, ESTALE, ENOMEM, EAGAIN or ENFILE OSError anywhere else in the
+  fitter or in `tesseract.py` (reading TALYS output or the checkpoint,
+  starting the fitter) stops with exit 75 at once. Disk full (ENOSPC,
+  EDQUOT) is not retried: it lasts until someone frees space.
+- After 10 failed TALYS runs in a row (`CANARY_AFTER_FAILURES`) the fit
+  reruns TALYS at its best point so far, where it succeeded before; if it
+  fails there too, the host is broken: exit 75. The check is not an
+  evaluation (not counted, logged or scored), so the fit's path does not
+  change. Before any run has succeeded, 10 crashes in a row with the same
+  signal, each under 1 s (`INSTANT_CRASH_SECONDS`), mean the same. On the
+  cluster (C1 34Ar, 2026-12-18 and -20) such bursts were 25, 28 and 54
+  SIGSEGVs, each within about 1 s; a real TALYS run takes tens of seconds.
+  Crashes at some parameters, with successes elsewhere, stay failed points.
+
+Since failed points are never logged, the retried fit re-evaluates them and
+ends where an uninterrupted fit would. The npz records `n_failed_evals`
+(TALYS evaluations of the fit that failed and were scored 1e99; a warning
+is printed when it is not 0) and `ended_on_failed_point`: when the optimiser
+reports a failed point (Powell can step onto one after a line search whose
+points all failed), the best point seen is the fit.
+
+A fit npz without a rate table (the best-fit rate run failed; the fit is
+kept) is not a finished fit for `tesseract.py`: the fit counts as failed
+(exit 3, which is not requeued), and the next invocation runs
+`talys_opt_with_unc.py --fix-missing-rates` for it, which reruns only the
+rate step from the saved best-fit parameters and patches the npz. If the
+rate still fails the fit stays failed and is kept; it is never refitted.
+
+The job wrapper should also exit 75 when the node itself is broken
+(`date`, `rm` or `talys` cannot be run), for example by ending it with:
+
+```
+rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 75 ] && \
+   ! { command -v date && command -v rm && [ -x "$(command -v talys)" ]; } >/dev/null 2>&1; then
+  echo "host check failed after exit $rc: exit 75" >&2; rc=75
+fi
+echo "end $(date -Is 2>/dev/null)  exit $rc"
+exit $rc
+``` `talys_opt_with_unc.py --debug-talys`
 runs TALYS once at x0 and prints the output it finds.
 
 ## Templates

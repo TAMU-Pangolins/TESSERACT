@@ -29,7 +29,7 @@ import talys_pipeline_harness as harness  # noqa: E402
 
 FIXTURES = harness.FIXTURES
 NEW_DEFAULT_KEYS = {'fit_observable', 'fit_rate_source', 'fit_rate_primary', 'x_rate_astro', 'fit_rate_astro',
-                    'replayed_evaluations'}
+                    'replayed_evaluations', 'n_failed_evals', 'ended_on_failed_point'}
 
 
 def configuration(ejectile='p', **script):

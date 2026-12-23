@@ -18,10 +18,13 @@ Rules:
   • All skip/resume decisions are file checks — no interactive prompts,
       safe for nohup / background execution. Outputs are written atomically
       (temporary file + rename); [integration] tables and [talys] npz files
-      must also read back complete, otherwise they are redone. A failed fit
-      makes the pipeline exit with status 3 (EXIT_FIT_FAILED) after the
-      remaining fits have run, or 75 (EXIT_TALYS_KILLED, retry the job) when
-      every failed fit stopped because TALYS was killed by a signal; any
+      must also read back complete, otherwise they are redone; a fit npz
+      without a rate table gets only its rate step rerun. A failed fit
+      (a fit without a rate table included) makes the pipeline exit with
+      status 3 (EXIT_FIT_FAILED) after the remaining fits have run, or 75
+      (EXIT_TALYS_KILLED, retry the job) when every failed fit stopped
+      because TALYS was killed by a signal or the host failed; a host or
+      file-system error (EIO, ESTALE, ...) anywhere also exits 75; any
       other error exits with status 1.
   • [ratesmc] is the one exception: nothing downstream ([integration]/
       [talys]) reads RatesMC's own output, so if the RatesMC executable
@@ -55,6 +58,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+import numpy as np
+
 # Absolute directory containing this script — used to locate sibling scripts
 # so subprocess calls work regardless of the working directory (e.g. condor).
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -65,7 +70,8 @@ from nucres.physics import wigner_limit_eV
 from nucres.reaction_names import file_stem
 from nucres.ratesmc_output import count_valid_rate_rows
 from common.provenance import provenance_record
-from common.atomic_io import atomic_copyfile, npz_is_complete, table_is_complete
+from common.atomic_io import (atomic_copyfile, is_environment_error, npz_is_complete,
+                              table_is_complete)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -163,11 +169,13 @@ def _integrated_output_paths(reaction: str, dE_list: list, tag: str, runs: int,
 
 
 # Exit status when every step ran but one or more [talys] fits failed (the
-# fitter exited non-zero or left no complete npz); other errors exit 1.
+# fitter exited non-zero or left no complete npz, or one without a rate
+# table); other errors exit 1.
 EXIT_FIT_FAILED = 3
 # Exit status when every failed fit stopped because TALYS kept being killed
-# by a signal (talys_opt_with_unc.EXIT_TALYS_KILLED, EX_TEMPFAIL): a host
-# problem, not a fit result. Those fits keep their checkpoint and evaluation
+# by a signal or the host failed under it (talys_opt_with_unc.EXIT_TALYS_KILLED,
+# EX_TEMPFAIL), and on a host or file-system error (EIO, ESTALE, ...)
+# anywhere: a host problem, not a fit result. Those fits keep their checkpoint and evaluation
 # log, so a retried job resumes them; a condor submit file can requeue on it
 # a bounded number of times (max_retries = 3, retry_until = ExitCode =!= 75;
 # see docs/configuration.md), never with a bare on_exit_remove.
@@ -178,6 +186,15 @@ EXIT_TALYS_KILLED = 75
 # required, so fits saved before then still count as done.
 TALYS_NPZ_KEYS = ("x_exp", "y_exp", "y_err", "x_xs", "y_xs", "x_rate", "y_best_rate",
                   "params_best", "param_names")
+
+
+def npz_has_rate(path) -> bool:
+    """True if the fit npz at *path* (complete per TALYS_NPZ_KEYS) holds a
+    non-empty rate table (x_rate and y_best_rate). A fit whose rate run
+    failed is saved without one (talys_opt_with_unc.py keeps the fit)."""
+    with open(path, "rb") as fh, np.load(fh, allow_pickle=True) as data:
+        return (len(np.atleast_1d(data["x_rate"])) > 0
+                and len(np.atleast_1d(data["y_best_rate"])) > 0)
 
 
 def _move_aside(path: Path) -> Path:
@@ -864,9 +881,19 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
     If run_idx is given, only process files whose name contains _run{run_idx}.
 
     exp_files : list of Path — the integrated XS files to fit
+    A complete npz without a rate table (npz_has_rate: the best-fit rate
+    run failed and the fit was kept) is not done: the fitter's
+    --fix-missing-rates reruns only the rate step from the saved best-fit
+    parameters, once per invocation, and the npz is patched in place. A fit
+    still without a rate afterwards (fresh or recovered) counts as failed,
+    so the job exits EXIT_FIT_FAILED (never requeued); the next invocation
+    tries the rate step again, never the fit.
+
     Returns (failed, killed): the names of the files whose fit failed
-    (non-zero exit, or no complete npz afterwards), and those of them whose
-    fitter exited EXIT_TALYS_KILLED; the other fits still run.
+    (non-zero exit, or no complete npz with a rate table afterwards), and
+    those of them whose fitter exited EXIT_TALYS_KILLED, or could not be
+    started because of the host (is_environment_error); the other fits
+    still run.
     """
     if run_idx is not None:
         exp_files = [f for f in exp_files if re.search(rf'_run{run_idx}(\D|$)', f.stem)]
@@ -886,35 +913,55 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
     killed = []
     for exp_file in exp_files:
         npz = _talys_npz_path(exp_file, out_root=talys_out_dir)
-        if npz_is_complete(npz, TALYS_NPZ_KEYS):
-            n_skipped += 1
-            continue
-        if npz.exists():
-            aside = _move_aside(npz)
-            print(f"[talys] WARNING: {npz} is empty or incomplete; moved to {aside.name} "
-                  "and refitting.", flush=True)
-
-        print(f"[talys] Fitting {exp_file.name} ...", flush=True)
         cmd = [
             _PYTHON, str(script_path),
             "--input",      input_path,
             "--exp-file",   str(exp_file),
             "--output-dir", talys_out_dir,
         ]
-        result = subprocess.run(cmd)
+        rate_only = False
+        if npz_is_complete(npz, TALYS_NPZ_KEYS):
+            if npz_has_rate(npz):
+                n_skipped += 1
+                continue
+            rate_only = True
+            cmd.append("--fix-missing-rates")
+            print(f"[talys] {npz.name} has the fit but no rate table; recomputing the rate "
+                  "from its best-fit parameters ...", flush=True)
+        else:
+            if npz.exists():
+                aside = _move_aside(npz)
+                print(f"[talys] WARNING: {npz} is empty or incomplete; moved to {aside.name} "
+                      "and refitting.", flush=True)
+            print(f"[talys] Fitting {exp_file.name} ...", flush=True)
+
+        try:
+            returncode = subprocess.run(cmd).returncode
+        except OSError as exc:
+            if not is_environment_error(exc):
+                raise
+            print(f"[talys] ERROR: could not start the fitter for {exp_file.name}: {exc}",
+                  flush=True)
+            returncode = EXIT_TALYS_KILLED
         # Continue with the other files, but report the failure in the exit status.
-        if result.returncode != 0:
+        if returncode != 0:
             failed.append(exp_file.name)
-            if result.returncode == EXIT_TALYS_KILLED:
+            if returncode == EXIT_TALYS_KILLED:
                 killed.append(exp_file.name)
-            print(f"[talys] ERROR: optimisation failed for {exp_file.name} "
-                  f"(exit code {result.returncode}"
-                  f"{': TALYS killed by a signal, retry the job' if result.returncode == EXIT_TALYS_KILLED else ''}).",
+            print(f"[talys] ERROR: {'rate recovery' if rate_only else 'optimisation'} failed "
+                  f"for {exp_file.name} (exit code {returncode}"
+                  f"{': host failure or TALYS killed, retry the job' if returncode == EXIT_TALYS_KILLED else ''}).",
                   flush=True)
         elif not npz_is_complete(npz, TALYS_NPZ_KEYS):
             failed.append(exp_file.name)
             print(f"[talys] ERROR: {exp_file.name}: fitter exited 0 but {npz} is missing "
                   "or incomplete.", flush=True)
+        elif not npz_has_rate(npz):
+            # The fit is kept; a later invocation reruns only the rate step.
+            failed.append(exp_file.name)
+            print(f"[talys] ERROR: {exp_file.name}: {npz.name} has no rate table (the best-fit "
+                  "rate run failed); the fit is kept and a rerun recomputes only the rate.",
+                  flush=True)
 
     if n_skipped:
         print(f"[talys] {n_skipped}/{len(exp_files)} file(s) already had results — skipped.")
@@ -1114,5 +1161,19 @@ def main():
     print("Pipeline complete.")
 
 
+def _main_exit_on_host_failure():
+    """main(), but a host or file-system failure (is_environment_error: EIO,
+    ESTALE, ...) anywhere exits EXIT_TALYS_KILLED, so the job is retried;
+    every step keeps or skips its completed outputs."""
+    try:
+        main()
+    except OSError as exc:
+        if not is_environment_error(exc):
+            raise
+        print(f"ERROR: host or file-system failure: {exc!r}. Exit {EXIT_TALYS_KILLED}, "
+              "retry the job.", file=sys.stderr, flush=True)
+        sys.exit(EXIT_TALYS_KILLED)
+
+
 if __name__ == "__main__":
-    main()
+    _main_exit_on_host_failure()

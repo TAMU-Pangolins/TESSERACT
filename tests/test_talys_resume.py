@@ -14,6 +14,7 @@ These tests run talys_opt_with_unc.main() end to end against the fake TALYS
 condor eviction does (SystemExit from the SIGTERM handler, mid-fit).
 """
 import contextlib
+import errno
 import io
 import os
 from pathlib import Path
@@ -51,6 +52,23 @@ def evict_after(n_runs):
         if calls['n'] > n_runs:
             raise Evicted(143)
         return real(params, cfg)
+    return run
+
+
+def exec_fails(first, last=None, error=errno.EIO):
+    """subprocess.run that cannot start TALYS (OSError *error*, as on the
+    2026-12-18 NFS fault: "[Errno 5] Input/output error: 'talys'") on TALYS
+    starts first..last (1-based; last None: every start from first on)."""
+    real = optimizer.subprocess.run
+    calls = {'n': 0}
+
+    def run(args, *a, **k):
+        if list(args) != ['talys']:
+            return real(args, *a, **k)
+        calls['n'] += 1
+        if calls['n'] >= first and (last is None or calls['n'] <= last):
+            raise OSError(error, os.strerror(error), 'talys')
+        return real(args, *a, **k)
     return run
 
 
@@ -220,6 +238,163 @@ class ResumeTest(unittest.TestCase):
                                              module=reference)
         with np.load(npz) as fit, np.load(ref_npz) as ref:
             for key in ('params_best', 'y_best_rate', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+
+    def test_an_eio_starting_talys_is_retried_without_changing_the_fit(self):
+        _, reference = self.uninterrupted(POWELL)
+        root = self.directory('eio_once')
+        with patch.object(optimizer.subprocess, 'run', exec_fails(5, 6)):
+            npz, _, stdout = harness.run_pipeline(root, extra=POWELL)
+        self.assertRegex(stdout, r"could not start TALYS: \[Errno 5\] .*'talys' \(attempt 1\)")
+        self.assertIn('(attempt 2)', stdout)
+        with np.load(npz) as fit, np.load(reference) as ref:
+            for key in ('params_best', 'y_best_rate', 'y_xs', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+
+    def test_a_persistent_eio_starting_talys_exits_75_and_the_retry_recovers(self):
+        """The 2026-12-18 failure: exec of talys gives EIO from some point on."""
+        for error in (errno.EIO, errno.ESTALE, errno.ENOENT, errno.EACCES, errno.ENOEXEC):
+            with self.subTest(error=errno.errorcode[error]):
+                self.setUp()
+                ref_root, reference = self.uninterrupted(POWELL)
+                n_total = talys_runs(ref_root)
+                root = self.directory('eio')
+                with patch.object(optimizer.subprocess, 'run', exec_fails(n_total // 2, error=error)), \
+                        self.assertRaises(SystemExit) as stopped, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    harness.run_pipeline(root, extra=POWELL)
+                self.assertEqual(stopped.exception.code, 75)
+                self.assertIn('TALYS could not be started on all 3 attempts', stderr.getvalue())
+                self.assertFalse((self.run_dir(root) / f'talys_results_{STEM}.npz').exists())
+                self.assertTrue((self.run_dir(root) / 'checkpoint.json').exists())
+                self.assertTrue((self.run_dir(root) / f'evals_{STEM}.jsonl').exists())
+                npz, _, _ = harness.run_pipeline(root, extra=POWELL)
+                self.assert_same_fit(npz, reference)
+                self.assertEqual(talys_runs(root), n_total)
+
+    def test_an_eio_in_the_rate_run_exits_75_not_a_fit_without_a_rate(self):
+        ref_root, reference = self.uninterrupted(POWELL)
+        n_total = talys_runs(ref_root)     # the last run is the rate run
+        root = self.directory('eio_rate')
+        with patch.object(optimizer.subprocess, 'run', exec_fails(n_total)), \
+                self.assertRaises(SystemExit) as stopped, contextlib.redirect_stderr(io.StringIO()):
+            harness.run_pipeline(root, extra=POWELL)
+        self.assertEqual(stopped.exception.code, 75)
+        self.assertFalse((self.run_dir(root) / f'talys_results_{STEM}.npz').exists())
+        self.assertTrue((self.run_dir(root) / f'evals_{STEM}.jsonl').exists())
+        npz, _, _ = harness.run_pipeline(root, extra=POWELL)
+        self.assert_same_fit(npz, reference)
+
+    def test_talys_missing_from_the_start_is_a_failed_fit_not_a_retry(self):
+        with patch.object(optimizer.subprocess, 'run', exec_fails(1, error=errno.ENOENT)), \
+                patch.object(optimizer.shutil, 'which', return_value=None), \
+                self.assertRaises(SystemExit) as stopped:
+            harness.run_pipeline(self.directory('no_talys'), extra=POWELL)
+        self.assertIn('no TALYS evaluation succeeded', str(stopped.exception.code))
+
+    def test_talys_crashing_everywhere_from_a_point_on_exits_75(self):
+        """2026-12-20, 34Ar clw4 run 5: after 27 h of good runs, every TALYS run
+        crashed with SIGSEGV within one second. TALYS failing at the best
+        point, where it succeeded before, is the host: exit 75, and the retry
+        ends where the uninterrupted fit ends."""
+        ref_root, _ = self.uninterrupted(POWELL)
+        n_total = talys_runs(ref_root)
+        shutil.rmtree(ref_root)
+        counter = self.root / 'segv_counter'
+        self.assert_killed_then_recovers(
+            POWELL, {'FAKE_TALYS_SEGV_AFTER': f'{counter}:{n_total // 2}'}, 'segv_burst')
+
+    def test_a_burst_of_instant_crashes_before_any_success_exits_75(self):
+        """2026-12-18, 34Ar clw05 runs 23 and 25: 25 and 28 SIGSEGVs within about
+        1 s from the start, while the same TALYS input ran on other nodes. Run
+        25 then recovered and was saved with 28 points scored 1e99; now the
+        burst stops the fit, and the retry ends where the uninterrupted fit ends."""
+        _, reference = self.uninterrupted(POWELL)
+        root = self.directory('segv_burst_start')
+        with self.assertRaises(SystemExit) as stopped, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            harness.run_pipeline(root, extra=POWELL, env={'FAKE_TALYS_SEGV_RV': '0'})
+        self.assertEqual(stopped.exception.code, 75)
+        self.assertRegex(stderr.getvalue(), r'TALYS runs (in a row )?crashed with signal 11')
+        # A longer fit stops at the CANARY_AFTER_FAILURES-th crash of the burst.
+        with patch.object(optimizer, 'CANARY_AFTER_FAILURES', 3), \
+                self.assertRaises(SystemExit) as stopped, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            harness.run_pipeline(root, extra=POWELL, env={'FAKE_TALYS_SEGV_RV': '0'})
+        self.assertEqual(stopped.exception.code, 75)
+        self.assertIn('3 TALYS runs in a row crashed with signal 11', stderr.getvalue())
+        npz, _, _ = harness.run_pipeline(root, extra=POWELL)
+        with np.load(npz) as fit, np.load(reference) as ref:
+            for key in ('params_best', 'y_best_rate', 'y_xs', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+            self.assertEqual(int(fit['n_failed_evals']), 0)
+
+    def test_slow_crashes_before_any_success_are_failed_points(self):
+        """Only instant crashes count towards a burst: a crash after a real
+        run time is TALYS failing at those parameters."""
+        with patch.object(optimizer, 'INSTANT_CRASH_SECONDS', 0.0), \
+                self.assertRaises(SystemExit) as stopped:
+            harness.run_pipeline(self.directory('segv_slow'), extra=POWELL,
+                                 env={'FAKE_TALYS_SEGV_RV': '0'})
+        self.assertIn('no TALYS evaluation succeeded', str(stopped.exception.code))
+
+    def test_failed_evaluations_are_counted_in_the_npz(self):
+        _, reference = self.uninterrupted(POWELL)
+        npz, _, stdout = harness.run_pipeline(self.directory('segv_count'), extra=POWELL,
+                                              env={'FAKE_TALYS_SEGV_RV': '1.05'})
+        with np.load(npz) as fit, np.load(reference) as ref:
+            self.assertEqual(int(ref['n_failed_evals']), 0)
+            n_failed = int(fit['n_failed_evals'])
+        self.assertGreater(n_failed, 0)
+        self.assertEqual(stdout.count('FAILED (returncode=-11)'), n_failed)
+        self.assertIn(f'WARNING: {n_failed} TALYS evaluation(s) of this fit failed', stdout)
+
+    def test_an_optimiser_ending_on_a_failed_point_keeps_the_best_point(self):
+        """2026-12-20, 34Ar clw4 run 5: Powell 'terminated successfully' at a
+        1e99 point after 1,873 good evaluations; the message said no
+        evaluation had succeeded. The best point seen is the fit."""
+        _, reference = self.uninterrupted(POWELL)
+        real = optimizer.minimize
+
+        def ends_on_failed_point(*args, **kwargs):
+            res = real(*args, **kwargs)
+            res.x, res.fun = np.array([1.2, 5.0]), optimizer.BIG
+            return res
+        with patch.object(optimizer, 'minimize', ends_on_failed_point):
+            npz, _, stdout = harness.run_pipeline(self.directory('failed_end'), extra=POWELL)
+        self.assertIn('the optimiser ended on a failed point', stdout)
+        with np.load(npz) as fit, np.load(reference) as ref:
+            self.assertTrue(bool(fit['ended_on_failed_point']))
+            self.assertFalse(bool(ref['ended_on_failed_point']))
+            for key in ('params_best', 'y_best_rate', 'y_xs', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+
+    def test_a_crash_region_runs_the_canary_and_keeps_the_fit(self):
+        """Failed points in a row rerun TALYS at the best point; it succeeds
+        there, so the failures stay failed points (D4) and the fit is unchanged."""
+        env = {'FAKE_TALYS_SEGV_RV': '1.05'}
+        with patch.object(optimizer, 'CANARY_AFTER_FAILURES', 1):
+            npz, _, stdout = harness.run_pipeline(self.directory('canary'), extra=POWELL, env=env)
+        no_canary, _, _ = harness.run_pipeline(self.directory('no_canary'), extra=POWELL, env=env)
+        self.assertIn('TALYS still succeeds at the best point', stdout)
+        with np.load(npz) as fit, np.load(no_canary) as ref:
+            for key in ('params_best', 'y_best_rate', 'y_xs', 'chi2'):
+                np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
+
+    def test_a_fit_without_a_rate_gets_its_rate_from_the_rate_step_only(self):
+        """A rate run that fails saves the fit without a rate table;
+        --fix-missing-rates recomputes the rate from the saved best fit
+        (no refit) and it equals the uninterrupted fit's rate."""
+        _, reference = self.uninterrupted(POWELL)
+        root = self.directory('no_rate')
+        npz, _, _ = harness.run_pipeline(root, extra=POWELL, env={'FAKE_TALYS_NO_RATE': '1'})
+        with np.load(npz) as fit:
+            self.assertEqual(len(fit['y_best_rate']), 0)
+        n_fit = talys_runs(root)
+        harness.run_pipeline(root, extra=POWELL, argv_extra=('--fix-missing-rates',))
+        self.assertEqual(talys_runs(root), n_fit + 1)       # the rate run only
+        with np.load(npz) as fit, np.load(reference) as ref:
+            for key in ('params_best', 'x_rate', 'y_best_rate', 'y_xs', 'chi2'):
                 np.testing.assert_array_equal(fit[key], ref[key], err_msg=key)
 
     def test_least_squares_with_every_evaluation_failed_says_so(self):

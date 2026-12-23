@@ -36,6 +36,7 @@ Usage:
 """
 
 import argparse
+import errno
 import fcntl
 import glob
 import os
@@ -45,6 +46,7 @@ import signal
 import tempfile
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
@@ -57,7 +59,7 @@ from scipy.optimize import minimize
 
 from nucres.ratesmc_output import read_ratesmc_out
 from nucres.read_qvals import atomic_mass_u
-from common.atomic_io import atomic_savez, exit_on_sigterm
+from common.atomic_io import atomic_savez, exit_on_sigterm, is_environment_error
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Keys in [talys] that are consumed by this script but NOT written to talys.inp.
@@ -101,6 +103,17 @@ class TalysKilledError(RuntimeError):
     EXIT_TALYS_KILLED so the job can be retried."""
 
 
+class TalysEnvironmentError(TalysKilledError):
+    """The host or its file systems failed under TALYS, not the parameters.
+
+    Raised when TALYS cannot be started on every attempt (ENVIRONMENT_ERRNOS,
+    or the executable that was there at the start can no longer be run), on
+    an EIO/ESTALE-type OSError anywhere in a TALYS run, and when TALYS fails
+    at a point where it succeeded before (see make_objective's canary). Like
+    a kill it stops the fit with EXIT_TALYS_KILLED, keeping the checkpoint
+    and the evaluation log."""
+
+
 # A TALYS run killed by a signal is retried after each of these delays (s)
 # before TalysKilledError is raised.
 TALYS_KILL_RETRY_DELAYS = (10.0, 60.0, 300.0)
@@ -110,6 +123,30 @@ TALYS_KILL_RETRY_DELAYS = (10.0, 60.0, 300.0)
 # is TALYS failing at these parameters: a failed point, scored like any
 # other, or a requeued job would stop at the same point for ever.
 EXTERNAL_KILL_SIGNALS = frozenset({signal.SIGTERM, signal.SIGKILL, signal.SIGHUP, signal.SIGINT})
+
+# Starting TALYS fails with one of these when its executable, found earlier,
+# is on a file system that has gone away or is being replaced; before the
+# executable was ever found they mean it is not installed (a failed point).
+TALYS_EXEC_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.ETXTBSY})
+
+# 'available': the talys executable was on PATH when the fit started, or a
+# TALYS process has been started.
+_TALYS_STATE = {'available': False}
+# Per thread: (signal, seconds) of the last run_talys call if it ended with a
+# crash signal, else None.
+_LAST_CRASH = threading.local()
+
+# After this many consecutive failed TALYS runs in a fit, the fit checks the
+# host (make_objective): with a best point so far it reruns TALYS there,
+# where TALYS succeeded before, and a failure there too means the host is
+# broken (TalysEnvironmentError), not the parameters; with no best point
+# yet, CANARY_AFTER_FAILURES consecutive instant crashes (the same crash
+# signal, each under INSTANT_CRASH_SECONDS; a real evaluation takes tens of
+# seconds) mean the same. A crash region with successes elsewhere stays a
+# set of failed points (D4, review 5). On the cluster (C1 34Ar, 2026-12-18
+# and -20) the bursts were 25, 28 and 54 crashes, each within about 1 s.
+CANARY_AFTER_FAILURES = 10
+INSTANT_CRASH_SECONDS = 1.0
 
 
 def _now() -> str:
@@ -592,33 +629,58 @@ def write_talys_files(
     return inp_path
 
 
+def _talys_start_failed(exc: OSError) -> bool:
+    """True if TALYS could not be started because of the host, not the installation."""
+    return is_environment_error(exc) or (exc.errno in TALYS_EXEC_ERRNOS
+                                         and _TALYS_STATE['available'])
+
+
 def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
     """Run TALYS in workdir, reading from inp_path. Returns True on success.
 
-    A run killed by an external signal (EXTERNAL_KILL_SIGNALS) is retried
-    after each TALYS_KILL_RETRY_DELAYS delay; if every attempt is killed,
-    TalysKilledError is raised (see there). Any other failure, a crash
-    signal included, returns False: a failed point.
+    A run killed by an external signal (EXTERNAL_KILL_SIGNALS), or that
+    could not be started because of the host (_talys_start_failed: EIO,
+    ESTALE, ..., or ENOENT/EACCES/ENOEXEC/ETXTBSY for an executable found
+    earlier), is retried after each TALYS_KILL_RETRY_DELAYS delay; if every
+    attempt fails so, TalysKilledError or TalysEnvironmentError is raised
+    (see there), as for any other ENVIRONMENT_ERRNOS OSError here. Any other
+    failure, a crash signal included, returns False: a failed point.
     """
+    _LAST_CRASH.value = None
     try:
         inputs = set(os.listdir(workdir))     # what a retry starts from
         for attempt, delay in enumerate((*TALYS_KILL_RETRY_DELAYS, None), start=1):
             with open(inp_path, "rb") as fin:
-                p = subprocess.run(
-                    ["talys"],
-                    cwd=workdir,
-                    stdin=fin,
-                    capture_output=True,
-                    text=True,
-                )
-            if p.returncode >= 0 or -p.returncode not in EXTERNAL_KILL_SIGNALS:
-                break
-            tail = p.stdout.strip().splitlines()[-1:] if p.stdout else []
-            print(f"[TALYS] {_now()} killed by signal {-p.returncode} (attempt {attempt}); "
-                  f"last output line: {tail[0].strip() if tail else '(none)'}", flush=True)
-            if delay is None:
-                raise TalysKilledError(
-                    f"TALYS was killed by signal {-p.returncode} on all {attempt} attempts in {workdir}")
+                started = time.monotonic()
+                try:
+                    p = subprocess.run(
+                        ["talys"],
+                        cwd=workdir,
+                        stdin=fin,
+                        capture_output=True,
+                        text=True,
+                    )
+                except OSError as exc:
+                    if not _talys_start_failed(exc):
+                        raise
+                    p, start_error = None, exc
+            if p is None:
+                print(f"[TALYS] {_now()} could not start TALYS: {start_error} (attempt {attempt})",
+                      flush=True)
+                if delay is None:
+                    raise TalysEnvironmentError(
+                        f"TALYS could not be started on all {attempt} attempts in {workdir} "
+                        f"({start_error})") from start_error
+            else:
+                _TALYS_STATE['available'] = True
+                if p.returncode >= 0 or -p.returncode not in EXTERNAL_KILL_SIGNALS:
+                    break
+                tail = p.stdout.strip().splitlines()[-1:] if p.stdout else []
+                print(f"[TALYS] {_now()} killed by signal {-p.returncode} (attempt {attempt}); "
+                      f"last output line: {tail[0].strip() if tail else '(none)'}", flush=True)
+                if delay is None:
+                    raise TalysKilledError(
+                        f"TALYS was killed by signal {-p.returncode} on all {attempt} attempts in {workdir}")
             for name in os.listdir(workdir):     # start the retry from the input files only
                 if name not in inputs:
                     path = os.path.join(workdir, name)
@@ -631,6 +693,8 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
                             pass
             time.sleep(delay)
         if p.returncode != 0:
+            if p.returncode < 0:
+                _LAST_CRASH.value = (-p.returncode, time.monotonic() - started)
             print(f"[TALYS] {_now()} FAILED (returncode={p.returncode})", flush=True)
             if p.stdout.strip():
                 print(f"[TALYS] stdout:\n{p.stdout.strip()}", flush=True)
@@ -646,8 +710,13 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
         return True
     except TalysKilledError:
         raise
-    except FileNotFoundError:
-        print("[TALYS] ERROR: 'talys' executable not found on PATH.", flush=True)
+    except OSError as exc:
+        if is_environment_error(exc):
+            raise TalysEnvironmentError(f"TALYS run in {workdir} failed: {exc}") from exc
+        if isinstance(exc, FileNotFoundError):
+            print("[TALYS] ERROR: 'talys' executable not found on PATH.", flush=True)
+        else:
+            print(f"[TALYS] ERROR: {exc}", flush=True)
         return False
     except Exception as exc:
         print(f"[TALYS] ERROR: {exc}", flush=True)
@@ -681,6 +750,8 @@ def read_ap_tot(workdir: str, cfg: Optional[dict] = None) -> Optional[Tuple[np.n
             raise ValueError('nonfinite energy or cross section')
         return x, y
     except Exception as exc:
+        if is_environment_error(exc):
+            raise TalysEnvironmentError(f"reading {path}: {exc}") from exc
         print(f"[TALYS] Invalid cross-section output {path}: {exc}", flush=True)
         return None
 
@@ -734,6 +805,8 @@ def read_binary_tot(workdir: str, cfg: dict) -> Optional[Tuple[np.ndarray, np.nd
             raise ValueError('nonfinite energy or cross section')
         return x, y
     except Exception as exc:
+        if is_environment_error(exc):
+            raise TalysEnvironmentError(f"reading {path}: {exc}") from exc
         print(f"[TALYS] Invalid cross-section output {path}: {exc}", flush=True)
         return None
 
@@ -764,6 +837,8 @@ def read_astrorate(workdir: str, cfg: Optional[dict] = None) -> Optional[Tuple[n
             raise ValueError('nonfinite temperature or reaction rate')
         return x, y
     except Exception as exc:
+        if is_environment_error(exc):
+            raise TalysEnvironmentError(f"reading {path}: {exc}") from exc
         print(f"[TALYS] Invalid reaction-rate output {path}: {exc}", flush=True)
         return None
 
@@ -1566,7 +1641,8 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     n_resid    = n_fit + (len(opt_params) if prior_sigma is not None else 0)
     FAIL_RESID = 1e3
 
-    state = {'count': 0, 'best': (np.inf, None), 'best_parts': None, 'worst': 0.0}
+    state = {'count': 0, 'best': (np.inf, None), 'best_parts': None, 'worst': 0.0,
+             'failed_runs': 0, 'failure_streak': 0, 'crash_burst': []}
     lock  = threading.Lock()
 
     # Evaluation log (see evaluation_log_path): replay what is there, append
@@ -1641,6 +1717,46 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                  'prior': prior, 'dof': dof}
         return np.concatenate([r_data, r_prior]), total, parts
 
+    def _after_failure(crash):
+        """Count a failed TALYS run (crash: (signal, seconds) for a crash
+        signal, else None) and check the host after CANARY_AFTER_FAILURES in
+        a row. With a best point so far, rerun TALYS there (it succeeded
+        there before, in this run or in the replayed log); if it fails there
+        too, raise TalysEnvironmentError. The canary run is not an
+        evaluation: it is not counted, logged or scored, so the optimiser's
+        path is unchanged. With no best point yet, a burst of
+        CANARY_AFTER_FAILURES instant crashes with the same signal raises
+        TalysEnvironmentError."""
+        with lock:
+            state['failed_runs'] += 1
+            state['failure_streak'] += 1
+            instant = crash is not None and crash[1] < INSTANT_CRASH_SECONDS
+            if instant and all(c[0] == crash[0] for c in state['crash_burst']):
+                state['crash_burst'].append(crash)
+            else:
+                state['crash_burst'] = [crash] if instant else []
+            if state['best'][1] is None:
+                burst = len(state['crash_burst'])
+                if burst >= CANARY_AFTER_FAILURES:
+                    raise TalysEnvironmentError(
+                        f"{burst} TALYS runs in a row crashed with signal {crash[0]}, each within "
+                        f"{max(c[1] for c in state['crash_burst']):.2f} s, before any run succeeded: "
+                        "the host, not the parameters")
+                return
+            if state['failure_streak'] < CANARY_AFTER_FAILURES:
+                return
+            streak, best = state['failure_streak'], state['best'][1].copy()
+            state['failure_streak'] = 0
+        print(f"[TALYS] {_now()} {streak} TALYS runs failed in a row; rerunning TALYS at the "
+              f"best point so far {best.tolist()} to check the host", flush=True)
+        out = run_talys_get_xs(best, cfg)
+        if out is None or talys_to_bins(out[1], cfg, len(y_exp)) is None:
+            raise TalysEnvironmentError(
+                f"{streak} TALYS runs failed in a row, and TALYS now fails at {best.tolist()}, "
+                "where it succeeded before: the host, not the parameters")
+        print(f"[TALYS] {_now()} TALYS still succeeds at the best point: the failures are "
+              "failed points", flush=True)
+
     def _evaluate(params: np.ndarray, need_residuals: bool = True):
         """
         One TALYS evaluation.  Returns (residual_vector, total_loss);
@@ -1672,7 +1788,11 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
             out = run_talys_get_xs(params, cfg)
             y_t = talys_to_bins(out[1], cfg, len(y_exp)) if out is not None else None
             if y_t is None:
+                _after_failure(getattr(_LAST_CRASH, 'value', None))
                 return None, BIG
+            with lock:
+                state['failure_streak'] = 0
+                state['crash_burst'] = []
             residual_vector, total, parts = _residual_statistics(params, y_t)
             _log_evaluation(params, total, parts, residual_vector)
         chi2, chi2_red, prior = parts['chi2'], parts['chi2_red'], parts['prior']
@@ -2420,13 +2540,21 @@ def _stop_killed(exc: Exception, key: str):
 def main():
     """Run the fitter; a TALYS run killed on every attempt anywhere (the fit,
     the best-fit and rate runs, final_jacobian, the quasi-likelihood scale,
-    --fix-missing-rates) exits EXIT_TALYS_KILLED, keeping the checkpoint and
-    the evaluation log."""
+    --fix-missing-rates), a host failure under TALYS (TalysEnvironmentError)
+    and an ENVIRONMENT_ERRNOS OSError anywhere exit EXIT_TALYS_KILLED,
+    keeping the checkpoint and the evaluation log."""
     try:
         _main()
     except TalysKilledError as exc:
         print(f"ERROR: {exc}. Stopping with exit {EXIT_TALYS_KILLED}; the checkpoint and "
               "evaluation log are kept.", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_TALYS_KILLED)
+    except OSError as exc:
+        if not is_environment_error(exc):
+            raise
+        print(f"ERROR: host or file-system failure: {exc!r}. Stopping with exit "
+              f"{EXIT_TALYS_KILLED}; the checkpoint and evaluation log are kept.",
+              file=sys.stderr, flush=True)
         raise SystemExit(EXIT_TALYS_KILLED)
 
 
@@ -2468,6 +2596,8 @@ def _main():
              "the exp_file name. Ignored outside --fix-missing-rates mode.",
     )
     args = ap.parse_args()
+    # A talys executable found now that later cannot be started is a host failure.
+    _TALYS_STATE['available'] = shutil.which("talys") is not None
 
     # ── Load config ───────────────────────────────────────────────────────────
     cfg = load_config(args.input)
@@ -2595,6 +2725,8 @@ def _main():
     try:
         ckpt = checkpoint_load(checkpoint_path, checkpoint_key, [op.name for op in opt_params])
     except Exception as exc:
+        if is_environment_error(exc):
+            raise
         ckpt = None
         print(f"[checkpoint] WARNING: could not load checkpoint ({exc}), starting from x0.", flush=True)
 
@@ -2656,12 +2788,31 @@ def _main():
     print("\n=== Optimisation complete ===")
     print(res)
     params_best = np.asarray(res.x, dtype=float)
-    if obj.state['best'][1] is None or not np.isfinite(res.fun) or res.fun >= BIG:
+    burst = obj.state['crash_burst']
+    if obj.state['best'][1] is None and burst and len(burst) == obj.state['failed_runs']:
+        # Every TALYS run of the fit crashed at once with the same signal,
+        # fewer than CANARY_AFTER_FAILURES times: the host, as for a burst.
+        raise TalysEnvironmentError(
+            f"all {len(burst)} TALYS runs crashed with signal {burst[-1][0]}, each within "
+            f"{max(c[1] for c in burst):.2f} s, and none succeeded: the host, not the parameters")
+    if obj.state['best'][1] is None:
         # Every evaluation failed: res.x is just the start point (least_squares
         # reports its fill residuals, not 1e99, hence the state check). The
         # checkpoint and evaluation log are kept for the record.
         raise SystemExit(f"ERROR: no TALYS evaluation succeeded in {obj.state['count']} tries "
                          "(objective 1e99); no results saved.")
+    ended_on_failed_point = not np.isfinite(res.fun) or res.fun >= BIG
+    if ended_on_failed_point:
+        # Powell can step onto a failed point after a line search whose
+        # points all failed and report it (clw4 34Ar run 5, 2026-12-20). The
+        # best point seen is a valid fit: keep it.
+        params_best = np.asarray(obj.state['best'][1], dtype=float)
+        print(f"WARNING: the optimiser ended on a failed point (objective 1e99); using the best "
+              f"point seen (loss {obj.state['best'][0]:.6g}).", flush=True)
+    n_failed_evals = int(obj.state['failed_runs'])
+    if n_failed_evals:
+        print(f"WARNING: {n_failed_evals} TALYS evaluation(s) of this fit failed and were scored "
+              f"as 1e99 (n_failed_evals in the npz).", flush=True)
     print("\nBest-fit parameters:")
     for i, op in enumerate(opt_params):
         print(f"  {op.name} = {params_best[i]:.6g}")
@@ -2681,6 +2832,7 @@ def _main():
     fit_info = obj.statistics(params_best, y_t, diagnostics=True)
     fit_info.update(optimizer_objective=float(res.fun), e_fit_min=E_FIT_MIN, e_fit_max=E_FIT_MAX,
                     exp_sigma_floor=SIGMA_FLOOR, talys_points_per_bin=N_PER_BIN, bin_width=BIN_WIDTH,
+                    n_failed_evals=n_failed_evals, ended_on_failed_point=ended_on_failed_point,
                     **resume_info)
     jac = getattr(res, 'jac', None)
     if jac is None and str(script.get('final_jacobian', 'n')).strip().lower() in ('y', 'yes', 'true', '1'):
@@ -2711,6 +2863,8 @@ def _main():
     except TalysKilledError as exc:
         _stop_killed(exc, checkpoint_key)
     except Exception as exc:
+        if is_environment_error(exc):     # not a rate failure: the host
+            _stop_killed(exc, checkpoint_key)
         print(f"\nWARNING: Could not compute/plot reaction rate: {exc!r}")
     fit_info.update(fit_observable=OBSERVABLE, fit_rate_source=RATE_SOURCE,
                     fit_rate_primary=RATE_PRIMARY[RATE_SOURCE], **rate_info)

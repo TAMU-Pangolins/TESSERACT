@@ -1,6 +1,7 @@
 """Outputs are written atomically, and lost or partial outputs are never treated as done."""
 
 import contextlib
+import errno
 import io
 import os
 from pathlib import Path
@@ -213,13 +214,27 @@ from pathlib import Path
 import numpy as np
 p = argparse.ArgumentParser()
 p.add_argument('--input'); p.add_argument('--exp-file'); p.add_argument('--output-dir')
+p.add_argument('--fix-missing-rates', action='store_true')
 a = p.parse_args()
 Path(a.output_dir).mkdir(parents=True, exist_ok=True)
-Path(a.output_dir, 'calls.txt').open('a').write(a.exp_file + '\\n')
+Path(a.output_dir, 'calls.txt').open('a').write(
+    a.exp_file + (':rate' if a.fix_missing_rates else '') + '\\n')
 mode = os.environ['FAKE_FIT_MODE']
 run_dir = Path(a.output_dir) / 'RUN_0'
 run_dir.mkdir(parents=True, exist_ok=True)
 npz = run_dir / f'talys_results_{Path(a.exp_file).stem}.npz'
+keys = %r
+if a.fix_missing_rates:
+    if mode == 'killed':
+        sys.exit(75)
+    if mode == 'ok':
+        data = dict(np.load(npz))
+        data['x_rate'] = data['y_best_rate'] = np.arange(3.0)
+        np.savez(npz, **data)
+    sys.exit(0)
+if mode == 'norate':
+    np.savez(npz, **{k: np.arange(3.0) for k in keys if k not in ('x_rate', 'y_best_rate')},
+             x_rate=np.array([]), y_best_rate=np.array([]))
 if mode == 'fail':
     sys.exit(1)
 if mode == 'killed':
@@ -227,7 +242,7 @@ if mode == 'killed':
 if mode == 'empty':
     npz.write_bytes(b'')
 if mode == 'ok':
-    np.savez(npz, **{k: np.arange(3.0) for k in %r})
+    np.savez(npz, **{k: np.arange(3.0) for k in keys})
 """
 
 
@@ -278,6 +293,42 @@ class PipelineFailureTest(unittest.TestCase):
         self.assertEqual(self.fit('ok'), [])
         self.assertEqual(self.fit('fail'), [])      # complete npz: the fitter is not called
         self.assertEqual(len(self.calls()), 1)
+
+    def test_an_npz_without_a_rate_table_is_not_a_completed_fit(self):
+        """C3 clw2 22Mg run 2 (2026-12-18): a fit saved without a rate table was
+        skipped as 'already had results' and the job exited 0."""
+        self.assertEqual(self.fit('norate'), [self.exp.name])    # fresh fit, no rate: failed
+        self.assertFalse(tesseract.npz_has_rate(self.npz))
+        # The next invocation reruns only the rate step, and it fails again: still
+        # failed (exit 3, never requeued), the fit is kept and not redone.
+        self.assertEqual(self.fit('still'), [self.exp.name])
+        self.assertEqual(self.fit_killed('killed'), [self.exp.name])   # a host failure there: 75
+        self.assertTrue(atomic_io.npz_is_complete(self.npz, tesseract.TALYS_NPZ_KEYS))
+        self.assertEqual(list(self.npz.parent.glob('*.incomplete*')), [])
+        # Recovered: done, and skipped afterwards.
+        self.assertEqual(self.fit('ok'), [])
+        self.assertTrue(tesseract.npz_has_rate(self.npz))
+        self.assertEqual(self.fit('fail'), [])
+        name = str(self.exp)
+        self.assertEqual(self.calls(), [name, name + ':rate', name + ':rate', name + ':rate'])
+
+    def test_a_fitter_that_cannot_be_started_because_of_the_host_is_retryable(self):
+        def eio(*args, **kwargs):
+            raise OSError(errno.EIO, 'Input/output error', 'python')
+        with patch.object(tesseract.subprocess, 'run', eio):
+            self.assertEqual(self.fit_killed('ok'), [self.exp.name])
+
+    def test_a_host_failure_anywhere_exits_75(self):
+        for error, code in ((errno.EIO, 75), (errno.ESTALE, 75)):
+            with self.subTest(error=error), \
+                    patch.object(tesseract, 'main', side_effect=OSError(error, 'x')), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as stopped:
+                tesseract._main_exit_on_host_failure()
+            self.assertEqual(stopped.exception.code, code)
+        with patch.object(tesseract, 'main', side_effect=OSError(errno.ENOSPC, 'x')), \
+                self.assertRaises(OSError):
+            tesseract._main_exit_on_host_failure()
 
     def test_an_empty_or_truncated_npz_is_not_treated_as_a_completed_fit(self):
         self.npz.parent.mkdir(parents=True)
