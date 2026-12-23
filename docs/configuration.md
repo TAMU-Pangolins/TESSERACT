@@ -523,25 +523,38 @@ job_machine_attrs_history_length = 4
 Never use a bare `on_exit_remove = ExitCode =!= 75`: on a host that keeps
 killing TALYS it requeues for ever.
 
+`talys_opt_with_unc.py --debug-talys` runs TALYS once at x0 and prints the
+output it finds.
+
 A host or file-system failure is treated like a kill (retried after 10 s,
 60 s and 300 s, then exit 75), never scored as a failed point:
 
-- TALYS cannot be started with EIO, ESTALE, ENOMEM, EAGAIN or ENFILE, or
-  with ENOENT, EACCES, ENOEXEC or ETXTBSY when `talys` was on `PATH` when the
-  fit started (an NFS fault, 2026-12-18: `[Errno 5] Input/output error:
-  'talys'`). If `talys` was never found, the points fail as before.
-- An EIO, ESTALE, ENOMEM, EAGAIN or ENFILE OSError anywhere else in the
-  fitter or in `tesseract.py` (reading TALYS output or the checkpoint,
-  starting the fitter) stops with exit 75 at once. Disk full (ENOSPC,
-  EDQUOT) is not retried: it lasts until someone frees space.
+- TALYS cannot be started with EIO, ESTALE, ENOMEM, EAGAIN or ENFILE (an
+  NFS fault, 2026-12-18: `[Errno 5] Input/output error: 'talys'`), or with
+  ENOENT, EACCES, ENOEXEC or ETXTBSY after TALYS has run successfully in
+  this process or the fit has a replayed evaluation log. Before that, those
+  four mean a broken installation, and the points fail as before.
+- An EIO, ESTALE, ENOMEM, EAGAIN or ENFILE OSError elsewhere in the fitter
+  (reading TALYS output or the checkpoint, the rate run), in `tesseract.py`
+  (starting a step) or in `build_ratesmc_input.py` and
+  `generate_cross_sections_vectorized.py` stops with exit 75 at once, and
+  `tesseract.py` passes the 75 on. RatesMC itself is not covered. Disk full
+  (ENOSPC, EDQUOT) is not retried: it lasts until someone frees space.
 - After 10 failed TALYS runs in a row (`CANARY_AFTER_FAILURES`) the fit
   reruns TALYS at its best point so far, where it succeeded before; if it
   fails there too, the host is broken: exit 75. The check is not an
   evaluation (not counted, logged or scored), so the fit's path does not
-  change. Before any run has succeeded, 10 crashes in a row with the same
-  signal, each under 1 s (`INSTANT_CRASH_SECONDS`), mean the same. On the
-  cluster (C1 34Ar, 2026-12-18 and -20) such bursts were 25, 28 and 54
-  SIGSEGVs, each within about 1 s; a real TALYS run takes tens of seconds.
+  change. Replayed successes reset the count, as successes do.
+- If the best-fit run fails at a point that succeeded during the fit, the
+  host broke late in the fit: exit 75.
+- Before any run has succeeded, 10 crashes in a row with the same signal,
+  each under 1 s (`INSTANT_CRASH_SECONDS`), mean the same; so do at least 3
+  (`CRASH_BURST_MIN`) when every run of the fit crashed so. On the cluster
+  (C1 34Ar, 2026-12-18 and -20) such bursts were 25, 28 and 54 SIGSEGVs,
+  each within about 1 s; a real TALYS run takes tens of seconds. Each host
+  that stops a fit on a burst is recorded in `RUN_j/host_bursts_<data
+  file>.json`; a burst after one on another host follows the parameters
+  (TALYS crashing at x0, say), so it is scored as failed points as before.
   Crashes at some parameters, with successes elsewhere, stay failed points.
 
 Since failed points are never logged, the retried fit re-evaluates them and
@@ -557,20 +570,28 @@ kept) is not a finished fit for `tesseract.py`: the fit counts as failed
 `talys_opt_with_unc.py --fix-missing-rates` for it, which reruns only the
 rate step from the saved best-fit parameters and patches the npz. If the
 rate still fails the fit stays failed and is kept; it is never refitted.
+If the npz was saved with another `\opt` block or `fit_observable` /
+`fit_rate_source`, the rate cannot be recomputed: the fitter says so and
+exits 1.
 
-The job wrapper should also exit 75 when the node itself is broken
-(`date`, `rm` or `talys` cannot be run), for example by ending it with:
+The job wrapper should also exit 75 when the node itself is broken. The
+check must run the tools (bash answers `command -v` from its hash table even
+after the file is gone), must not hang on a dead NFS mount, and needs
+`talys` on the wrapper's `PATH` (`run_job_r5.sh` exports it; drop that test
+otherwise, or every failure becomes a retry). Do not use `set -e` around it:
 
-```
-rc=$?
-if [ "$rc" -ne 0 ] && [ "$rc" -ne 75 ] && \
-   ! { command -v date && command -v rm && [ -x "$(command -v talys)" ]; } >/dev/null 2>&1; then
-  echo "host check failed after exit $rc: exit 75" >&2; rc=75
+```bash
+rc=0
+"$REGEN/code/.venv/bin/python" "$REGEN/code_r5/tesseract.py" --input "$1" --run-idx "$2" || rc=$?
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 75 ]; then
+  if ! timeout 60 date >/dev/null 2>&1 || ! timeout 60 rm --version >/dev/null 2>&1 ||
+     ! timeout 60 sh -c 't=$(command -v talys) && head -c1 "$t" >/dev/null' 2>/dev/null; then
+    echo "host check failed after exit $rc: exit 75" >&2; rc=75
+  fi
 fi
 echo "end $(date -Is 2>/dev/null)  exit $rc"
-exit $rc
-``` `talys_opt_with_unc.py --debug-talys`
-runs TALYS once at x0 and prints the output it finds.
+exit "$rc"
+```
 
 ## Templates
 

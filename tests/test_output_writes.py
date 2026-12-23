@@ -330,6 +330,21 @@ class PipelineFailureTest(unittest.TestCase):
                 self.assertRaises(OSError):
             tesseract._main_exit_on_host_failure()
 
+    def test_the_python_steps_exit_75_on_a_host_failure(self):
+        """build_ratesmc_input.py and generate_cross_sections_vectorized.py run
+        main() through run_exiting_on_host_failure (review 7, D7)."""
+        root = Path(__file__).resolve().parent.parent
+        for script in ('build_ratesmc_input.py', 'generate_cross_sections_vectorized.py'):
+            with self.subTest(script=script):
+                self.assertIn('run_exiting_on_host_failure(main)', (root / script).read_text())
+        def eio():
+            raise OSError(errno.EIO, 'Input/output error')
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+            atomic_io.run_exiting_on_host_failure(eio)
+        self.assertEqual(stopped.exception.code, 75)
+        with self.assertRaises(FileNotFoundError):
+            atomic_io.run_exiting_on_host_failure(lambda: open(self.dir / 'absent'))
+
     def test_an_empty_or_truncated_npz_is_not_treated_as_a_completed_fit(self):
         self.npz.parent.mkdir(parents=True)
         for content in (b'', b'PK\x03\x04truncated'):

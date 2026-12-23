@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import tempfile
 import subprocess
 import sys
@@ -129,8 +130,9 @@ EXTERNAL_KILL_SIGNALS = frozenset({signal.SIGTERM, signal.SIGKILL, signal.SIGHUP
 # executable was ever found they mean it is not installed (a failed point).
 TALYS_EXEC_ERRNOS = frozenset({errno.ENOENT, errno.EACCES, errno.ENOEXEC, errno.ETXTBSY})
 
-# 'available': the talys executable was on PATH when the fit started, or a
-# TALYS process has been started.
+# 'available': TALYS has run successfully in this process, or the fit has a
+# replayed evaluation log: only then is an executable that cannot be started
+# (ENOENT, EACCES, ENOEXEC, ETXTBSY) the host and not a broken installation.
 _TALYS_STATE = {'available': False}
 # Per thread: (signal, seconds) of the last run_talys call if it ended with a
 # crash signal, else None.
@@ -147,6 +149,9 @@ _LAST_CRASH = threading.local()
 # and -20) the bursts were 25, 28 and 54 crashes, each within about 1 s.
 CANARY_AFTER_FAILURES = 10
 INSTANT_CRASH_SECONDS = 1.0
+# The end-of-fit rule (every run of a fit crashed instantly, fewer than
+# CANARY_AFTER_FAILURES times) needs at least this many crashes.
+CRASH_BURST_MIN = 3
 
 
 def _now() -> str:
@@ -672,7 +677,8 @@ def run_talys(workdir: str, inp_path: str, verbose: bool = False) -> bool:
                         f"TALYS could not be started on all {attempt} attempts in {workdir} "
                         f"({start_error})") from start_error
             else:
-                _TALYS_STATE['available'] = True
+                if p.returncode == 0:
+                    _TALYS_STATE['available'] = True
                 if p.returncode >= 0 or -p.returncode not in EXTERNAL_KILL_SIGNALS:
                     break
                 tail = p.stdout.strip().splitlines()[-1:] if p.stdout else []
@@ -1419,6 +1425,36 @@ def evaluation_log_path(checkpoint_path: str, key: str) -> str:
     return os.path.join(os.path.dirname(checkpoint_path) or ".", f"evals_{key}.jsonl")
 
 
+def host_bursts_path(checkpoint_path: str, key: str) -> str:
+    """Hosts on which fit *key* stopped on a crash burst (_first_burst_on_this_host)."""
+    return os.path.join(os.path.dirname(checkpoint_path) or ".", f"host_bursts_{key}.json")
+
+
+def _first_burst_on_this_host(path: Optional[str]) -> bool:
+    """Record a crash burst of this fit on this host in *path* and return True,
+    unless an earlier attempt already stopped on a burst on another host: then
+    the crashes follow the parameters, not the host, and they are failed
+    points (False). Without a path (no checkpoint) always True."""
+    import json as _json
+    if not path:
+        return True
+    host = socket.gethostname()
+    hosts = []
+    if os.path.exists(path):
+        try:
+            with open(path) as fh:
+                hosts = list(_json.load(fh))
+        except ValueError:
+            hosts = []
+    if any(h != host for h in hosts):
+        return False
+    tmp = f"{path}.{host}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        _json.dump(hosts + [host], fh)
+    os.replace(tmp, path)
+    return True
+
+
 # [talys] keys that only decide when a fit stops or how fast it runs: a log
 # written under a smaller maxiter is the start of the same path, so raising
 # maxiter continues a stopped fit from its log.
@@ -1642,7 +1678,10 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     FAIL_RESID = 1e3
 
     state = {'count': 0, 'best': (np.inf, None), 'best_parts': None, 'worst': 0.0,
-             'failed_runs': 0, 'failure_streak': 0, 'crash_burst': []}
+             'failed_runs': 0, 'failure_streak': 0, 'crash_burst': [],
+             'burst_is_physics': False}
+    bursts_path = (host_bursts_path(checkpoint_path, checkpoint_key or "fit")
+                   if checkpoint_path else None)
     lock  = threading.Lock()
 
     # Evaluation log (see evaluation_log_path): replay what is there, append
@@ -1658,6 +1697,8 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                 fh.write(_json.dumps({'fingerprint': fingerprint,
                                       'param_names': [op.name for op in opt_params]}) + "\n")
         replay['loaded'] = len(cache)
+        if cache:       # this TALYS executable has run successfully for this fit
+            _TALYS_STATE['available'] = True
 
     def _log_evaluation(params, total, parts, residual_vector):
         if not eval_log_path:
@@ -1737,7 +1778,14 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
                 state['crash_burst'] = [crash] if instant else []
             if state['best'][1] is None:
                 burst = len(state['crash_burst'])
-                if burst >= CANARY_AFTER_FAILURES:
+                if burst >= CANARY_AFTER_FAILURES and not state['burst_is_physics']:
+                    if not _first_burst_on_this_host(bursts_path):
+                        # An earlier attempt stopped on such a burst on another
+                        # host: the crashes follow the parameters (D1, review 7).
+                        state['burst_is_physics'] = True
+                        print(f"[TALYS] {_now()} {burst} instant crashes in a row again, after a "
+                              "burst on another host: scored as failed points", flush=True)
+                        return
                     raise TalysEnvironmentError(
                         f"{burst} TALYS runs in a row crashed with signal {crash[0]}, each within "
                         f"{max(c[1] for c in state['crash_burst']):.2f} s, before any run succeeded: "
@@ -1782,6 +1830,8 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
         if record is not None and (not need_residuals or 'r' in record):
             with lock:
                 replay['used'] += 1
+                state['failure_streak'] = 0      # a success, as when TALYS ran
+                state['crash_burst'] = []
             total, parts = float(record['f']), dict(record['parts'])
             residual_vector = np.asarray(record['r'], dtype=float) if 'r' in record else None
         else:
@@ -1872,6 +1922,7 @@ def make_objective(cfg: dict, x_exp: np.ndarray, y_exp: np.ndarray,
     objective.evaluate  = _evaluate
     objective.state     = state
     objective.replay    = replay
+    objective.bursts_path = bursts_path
     objective.scale     = scale
     objective.fit_objective = OBJECTIVE
     return objective
@@ -2491,6 +2542,12 @@ def fix_missing_rates_batch(out_root: str, cfg: dict, only_npz: str = None) -> N
             continue
         outcome = fix_missing_rate(npz_path, cfg, shared_out)
         tally[outcome] = tally.get(outcome, 0) + 1
+        if only_npz and outcome == "param_mismatch":
+            # tesseract.py reruns this for a fit without a rate: say why it cannot.
+            raise SystemExit(
+                f"[fix-rates] {npz_path}: saved with another \\opt block or fit_observable / "
+                "fit_rate_source than tesseract.in, so its rate cannot be recomputed. Restore "
+                "the configuration, or move the npz aside to refit.")
 
     print(
         f"\n[fix-rates] Done. {tally['fixed']} fixed, "
@@ -2596,8 +2653,8 @@ def _main():
              "the exp_file name. Ignored outside --fix-missing-rates mode.",
     )
     args = ap.parse_args()
-    # A talys executable found now that later cannot be started is a host failure.
-    _TALYS_STATE['available'] = shutil.which("talys") is not None
+    # A talys executable that ran and later cannot be started is a host failure.
+    _TALYS_STATE['available'] = False
 
     # ── Load config ───────────────────────────────────────────────────────────
     cfg = load_config(args.input)
@@ -2789,9 +2846,12 @@ def _main():
     print(res)
     params_best = np.asarray(res.x, dtype=float)
     burst = obj.state['crash_burst']
-    if obj.state['best'][1] is None and burst and len(burst) == obj.state['failed_runs']:
+    if obj.state['best'][1] is None and len(burst) >= CRASH_BURST_MIN \
+            and len(burst) == obj.state['failed_runs'] and not obj.state['burst_is_physics'] \
+            and _first_burst_on_this_host(obj.bursts_path):
         # Every TALYS run of the fit crashed at once with the same signal,
-        # fewer than CANARY_AFTER_FAILURES times: the host, as for a burst.
+        # fewer than CANARY_AFTER_FAILURES times: the host, as for a burst,
+        # unless an earlier attempt stopped so on another host.
         raise TalysEnvironmentError(
             f"all {len(burst)} TALYS runs crashed with signal {burst[-1][0]}, each within "
             f"{max(c[1] for c in burst):.2f} s, and none succeeded: the host, not the parameters")
@@ -2821,6 +2881,12 @@ def _main():
         out_xs = run_talys_get_xs(params_best, cfg)
     except TalysKilledError as exc:
         _stop_killed(exc, checkpoint_key)
+    if out_xs is None and np.array_equal(params_best, obj.state['best'][1]):
+        # The fit evaluated this point successfully (here or in the replayed
+        # log), so TALYS failing there now is the host (D2, review 7).
+        _stop_killed(TalysEnvironmentError(
+            f"TALYS now fails at the best-fit parameters {params_best.tolist()}, where it "
+            "succeeded during the fit: the host, not the parameters"), checkpoint_key)
     if out_xs is None:
         # No npz can be written; exit non-zero so the failure is not silent.
         # The point was evaluated during the fit, so a rerun can replay the
@@ -2881,6 +2947,8 @@ def _main():
     # and its evaluation log
     checkpoint_clear(checkpoint_path, checkpoint_key)
     evaluation_log_clear(eval_log)
+    if obj.bursts_path:
+        evaluation_log_clear(obj.bursts_path)
 
 
 if __name__ == "__main__":

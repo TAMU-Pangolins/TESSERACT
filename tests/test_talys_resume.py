@@ -285,12 +285,91 @@ class ResumeTest(unittest.TestCase):
         npz, _, _ = harness.run_pipeline(root, extra=POWELL)
         self.assert_same_fit(npz, reference)
 
-    def test_talys_missing_from_the_start_is_a_failed_fit_not_a_retry(self):
-        with patch.object(optimizer.subprocess, 'run', exec_fails(1, error=errno.ENOENT)), \
-                patch.object(optimizer.shutil, 'which', return_value=None), \
-                self.assertRaises(SystemExit) as stopped:
-            harness.run_pipeline(self.directory('no_talys'), extra=POWELL)
-        self.assertIn('no TALYS evaluation succeeded', str(stopped.exception.code))
+    def test_talys_that_never_ran_is_a_failed_fit_not_a_retry(self):
+        """ENOENT/EACCES/ENOEXEC before TALYS has ever run (here or in a replayed
+        log) is a broken installation, as on a785168 (review 7, D6)."""
+        for error in (errno.ENOENT, errno.EACCES, errno.ENOEXEC):
+            with self.subTest(error=errno.errorcode[error]):
+                self.setUp()
+                with patch.object(optimizer.subprocess, 'run', exec_fails(1, error=error)), \
+                        self.assertRaises(SystemExit) as stopped:
+                    harness.run_pipeline(self.directory('no_talys'), extra=POWELL)
+                self.assertIn('no TALYS evaluation succeeded', str(stopped.exception.code))
+
+    def test_a_crash_at_x0_is_retried_once_then_scored_on_another_host(self):
+        """Review 7, D1: x0 inside a region where TALYS crashes at once is the
+        parameters, not the host. The first host stops with 75 (it cannot
+        tell); on a second host the crashes are failed points, as on a785168,
+        so condor does not keep requeueing it."""
+        env = {'FAKE_TALYS_SEGV_RV': '0.95'}     # x0 = 1.0; bounds 0.8-1.2
+        for extra in (POWELL, 'method = least_squares\nmaxiter = 5\n'):
+            with self.subTest(extra=extra):
+                self.setUp()
+                root = self.directory('crash_x0')
+                with patch.object(optimizer.socket, 'gethostname', return_value='host-a'), \
+                        self.assertRaises(SystemExit) as stopped, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    harness.run_pipeline(root, extra=extra, env=env)
+                self.assertEqual(stopped.exception.code, 75)
+                for attempt in range(2):          # second host, then a third attempt
+                    with patch.object(optimizer.socket, 'gethostname', return_value='host-b'):
+                        try:
+                            npz, _, _ = harness.run_pipeline(root, extra=extra, env=env)
+                        except SystemExit as exc:
+                            self.assertIn('no TALYS evaluation succeeded', str(exc.code))
+                        else:
+                            with np.load(npz) as fit:
+                                self.assertGreater(int(fit['n_failed_evals']), 0)
+                            break
+
+    def test_the_host_breaking_late_in_the_fit_exits_75(self):
+        """Review 7, D2: crashes from the last few runs on, fewer than the
+        canary needs; the best-fit run fails at a point that succeeded."""
+        ref_root, reference = self.uninterrupted(POWELL)
+        n_total = talys_runs(ref_root)
+        for back in (2, 5):
+            with self.subTest(back=back):
+                counter = self.root / f'late_{back}'
+                root = self.directory(f'late_host_{back}')
+                with self.assertRaises(SystemExit) as stopped, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    harness.run_pipeline(root, extra=POWELL,
+                                         env={'FAKE_TALYS_SEGV_AFTER': f'{counter}:{n_total - back - 1}'})
+                self.assertEqual(stopped.exception.code, 75)
+                self.assertIn('TALYS now fails at the best-fit parameters', stderr.getvalue())
+                npz, _, _ = harness.run_pipeline(root, extra=POWELL)
+                self.assert_same_fit(npz, reference)
+
+    def test_replayed_successes_reset_the_failure_count(self):
+        """Review 7, D5: a resumed fit runs the canary as often as the uninterrupted one."""
+        env = {'FAKE_TALYS_SEGV_RV': '1.05'}
+        with patch.object(optimizer, 'CANARY_AFTER_FAILURES', 2):
+            ref_root = self.directory('streak_ref')
+            _, _, stdout = harness.run_pipeline(ref_root, extra=POWELL, env=env)
+            n_canary = stdout.count('to check the host')
+            n_total = talys_runs(ref_root)
+            root = self.directory('streak_resumed')
+            with patch.object(optimizer, 'run_talys_get_xs', evict_after(n_total // 2)), \
+                    self.assertRaises(Evicted):
+                harness.run_pipeline(root, extra=POWELL, env=env)
+            _, _, resumed = harness.run_pipeline(root, extra=POWELL, env=env)
+        # No two failures in a row in this fit: without the reset, failures
+        # separated by replayed successes would add canary runs on resume.
+        self.assertEqual(n_canary, 0)
+        self.assertIn('FAILED (returncode=-11)', resumed)
+        self.assertEqual(resumed.count('to check the host'), n_canary)
+
+    def test_rate_recovery_with_changed_settings_says_why(self):
+        """Review 7, D8."""
+        root = self.directory('rate_mismatch')
+        npz, _, _ = harness.run_pipeline(root, extra=POWELL, env={'FAKE_TALYS_NO_RATE': '1'})
+        exp = root / f'{STEM}.csv'
+        with self.assertRaises(SystemExit) as stopped:
+            harness.run_pipeline(root, extra=POWELL + 'fit_rate_source = integrate\n',
+                                 argv_extra=('--fix-missing-rates', '--exp-file', str(exp)))
+        self.assertIn('its rate cannot be recomputed', str(stopped.exception.code))
+        with np.load(npz) as fit:
+            self.assertEqual(len(fit['y_best_rate']), 0)
 
     def test_talys_crashing_everywhere_from_a_point_on_exits_75(self):
         """2026-12-20, 34Ar clw4 run 5: after 27 h of good runs, every TALYS run

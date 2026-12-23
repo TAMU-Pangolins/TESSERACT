@@ -10,7 +10,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 
-from common.atomic_io import atomic_open, exit_on_sigterm
+from common.atomic_io import atomic_open, exit_on_sigterm, run_exiting_on_host_failure
 from nucres.generator import HFBSamplerConfig, synthesize_sigma_from_hfb
 from nucres.physics import MASS_PROTON
 from nucres.ratesmc_export import (
@@ -1823,4 +1823,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     exit_on_sigterm()
-    main()
+    run_exiting_on_host_failure(main)   # EIO, ESTALE, ...: exit 75, retry the job

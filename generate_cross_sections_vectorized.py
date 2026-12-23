@@ -19,7 +19,7 @@ import os
 import re
 from pathlib import Path
 
-from common.atomic_io import atomic_open, atomic_savetxt, exit_on_sigterm
+from common.atomic_io import atomic_open, atomic_savetxt, exit_on_sigterm, run_exiting_on_host_failure
 from nucres.resonance import alpha_omp_metadata
 from nucres.reaction_names import file_stem
 from nucres.resonance_sum import ResonanceSum, rows_from_dataframe
@@ -230,4 +230,4 @@ def main():
 # ============================================================
 if __name__ == "__main__":
     exit_on_sigterm()
-    main()
+    run_exiting_on_host_failure(main)   # EIO, ESTALE, ...: exit 75, retry the job

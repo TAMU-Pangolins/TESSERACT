@@ -24,7 +24,8 @@ Rules:
       status 3 (EXIT_FIT_FAILED) after the remaining fits have run, or 75
       (EXIT_TALYS_KILLED, retry the job) when every failed fit stopped
       because TALYS was killed by a signal or the host failed; a host or
-      file-system error (EIO, ESTALE, ...) anywhere also exits 75; any
+      file-system error (EIO, ESTALE, ...) in tesseract.py or in one of the
+      Python steps it runs also exits 75 (RatesMC is not covered); any
       other error exits with status 1.
   • [ratesmc] is the one exception: nothing downstream ([integration]/
       [talys]) reads RatesMC's own output, so if the RatesMC executable
@@ -71,7 +72,7 @@ from nucres.reaction_names import file_stem
 from nucres.ratesmc_output import count_valid_rate_rows
 from common.provenance import provenance_record
 from common.atomic_io import (atomic_copyfile, is_environment_error, npz_is_complete,
-                              table_is_complete)
+                              run_exiting_on_host_failure, table_is_complete)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -174,8 +175,8 @@ def _integrated_output_paths(reaction: str, dE_list: list, tag: str, runs: int,
 EXIT_FIT_FAILED = 3
 # Exit status when every failed fit stopped because TALYS kept being killed
 # by a signal or the host failed under it (talys_opt_with_unc.EXIT_TALYS_KILLED,
-# EX_TEMPFAIL), and on a host or file-system error (EIO, ESTALE, ...)
-# anywhere: a host problem, not a fit result. Those fits keep their checkpoint and evaluation
+# EX_TEMPFAIL), and on a host or file-system error (EIO, ESTALE, ...) in
+# tesseract.py or its Python steps: a host problem, not a fit result. Those fits keep their checkpoint and evaluation
 # log, so a retried job resumes them; a condor submit file can requeue on it
 # a bounded number of times (max_retries = 3, retry_until = ExitCode =!= 75;
 # see docs/configuration.md), never with a bare on_exit_remove.
@@ -538,6 +539,10 @@ def step1_build_ratesmc(basics: dict, resonance: dict,
 
             print(f"[resonance] RUN_{j} ...", flush=True)
             result = subprocess.run(cmd)
+            if result.returncode == EXIT_TALYS_KILLED:
+                print(f"[resonance] build_ratesmc_input.py: host failure for RUN_{j}; exit "
+                      f"{EXIT_TALYS_KILLED}, retry the job.", file=sys.stderr, flush=True)
+                sys.exit(EXIT_TALYS_KILLED)
             if result.returncode != 0:
                 sys.exit(f"[resonance] build_ratesmc_input.py failed for RUN_{j}.")
         else:
@@ -853,6 +858,10 @@ def step2_generate_xs(basics: dict, resonance: dict, integration: dict, runs: in
 
             print(f"[integration] run {j}/{runs-1} ...", flush=True)
             result = subprocess.run(cmd)
+            if result.returncode == EXIT_TALYS_KILLED:
+                print(f"[integration] generate_cross_sections_vectorized.py: host failure for run "
+                      f"{j}; exit {EXIT_TALYS_KILLED}, retry the job.", file=sys.stderr, flush=True)
+                sys.exit(EXIT_TALYS_KILLED)
             if result.returncode != 0:
                 sys.exit(f"[integration] generate_cross_sections_vectorized.py failed for run {j}.")
         else:
@@ -950,7 +959,8 @@ def step3_talys_opt(talys: dict, exp_files: list, input_path: str,
                 killed.append(exp_file.name)
             print(f"[talys] ERROR: {'rate recovery' if rate_only else 'optimisation'} failed "
                   f"for {exp_file.name} (exit code {returncode}"
-                  f"{': host failure or TALYS killed, retry the job' if returncode == EXIT_TALYS_KILLED else ''}).",
+                  f"{': host failure or TALYS killed, retry the job' if returncode == EXIT_TALYS_KILLED else ''}"
+                  f"{'; see the [fix-rates] message above' if rate_only and returncode != EXIT_TALYS_KILLED else ''}).",
                   flush=True)
         elif not npz_is_complete(npz, TALYS_NPZ_KEYS):
             failed.append(exp_file.name)
@@ -1163,16 +1173,11 @@ def main():
 
 def _main_exit_on_host_failure():
     """main(), but a host or file-system failure (is_environment_error: EIO,
-    ESTALE, ...) anywhere exits EXIT_TALYS_KILLED, so the job is retried;
-    every step keeps or skips its completed outputs."""
-    try:
-        main()
-    except OSError as exc:
-        if not is_environment_error(exc):
-            raise
-        print(f"ERROR: host or file-system failure: {exc!r}. Exit {EXIT_TALYS_KILLED}, "
-              "retry the job.", file=sys.stderr, flush=True)
-        sys.exit(EXIT_TALYS_KILLED)
+    ESTALE, ...) in tesseract.py itself exits EXIT_TALYS_KILLED, so the job
+    is retried; every step keeps or skips its completed outputs. The child
+    scripts (build_ratesmc_input.py, generate_cross_sections_vectorized.py,
+    talys_opt_with_unc.py) exit 75 on such a failure too, and it is passed on."""
+    run_exiting_on_host_failure(main)
 
 
 if __name__ == "__main__":

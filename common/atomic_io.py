@@ -41,6 +41,25 @@ def is_environment_error(exc: BaseException) -> bool:
     return isinstance(exc, OSError) and exc.errno in ENVIRONMENT_ERRNOS
 
 
+# Exit status for a host or file-system failure (EX_TEMPFAIL): retry the job.
+EXIT_HOST_FAILURE = 75
+
+
+def run_exiting_on_host_failure(main: Callable[[], object]) -> None:
+    """Call *main*; an is_environment_error OSError exits EXIT_HOST_FAILURE
+    (tesseract.py passes it on, so the job is requeued), anything else
+    propagates unchanged."""
+    import sys
+    try:
+        main()
+    except OSError as exc:
+        if not is_environment_error(exc):
+            raise
+        print(f"ERROR: host or file-system failure: {exc!r}. Exit {EXIT_HOST_FAILURE}, "
+              "retry the job.", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_HOST_FAILURE)
+
+
 def _fsync_dir(directory: Path) -> None:
     """Persist the rename itself (best effort: not every file system allows it)."""
     try:
